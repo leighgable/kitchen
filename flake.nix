@@ -463,10 +463,11 @@
       llungRelayFor =
         system:
         let
-          inherit (sharedFor system) pkgs rustToolchain;
+          inherit (sharedFor system) pkgs;
+          minimalToolchain = pkgs.rust-bin.selectLatestNightlyWith (toolchain: toolchain.minimal);
           rustPlatform = pkgs.makeRustPlatform {
-            cargo = rustToolchain;
-            rustc = rustToolchain;
+            cargo = minimalToolchain;
+            rustc = minimalToolchain;
           };
         in
         rustPlatform.buildRustPackage {
@@ -479,6 +480,11 @@
             "-p"
             "relay"
           ];
+          # Prevent rustc from spawning multiple heavy LLVM codegen threads in parallel
+          enableParallelBuilding = false;
+          CARGO_BUILD_JOBS = "1";
+          CARGO_PROFILE_RELEASE_LTO = "off";
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
           doCheck = false;
           nativeBuildInputs = [
             pkgs.pkg-config
@@ -491,7 +497,7 @@
           # nativeBuildInputs = [ pkgs.pkg-config pkgs.removeReferencesTo ];
           # buildInputs = [ pkgs.sqlite pkgs.zstd ];
           postInstall = ''
-            remove-references-to -t ${rustToolchain} $out/bin/*
+            remove-references-to -t ${minimalToolchain} $out/bin/*
           '';
           meta = {
             description = "llung p2p relay server";
