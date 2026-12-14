@@ -269,6 +269,35 @@ task:
 - **Columns:** the model's loss terms show up as `val_*` / `train_*`
   (`train_loops` is the epoch's mean sampled K), plus `peak_mem_mb`.
 
+### Active-saccade vision JEPA (local Unsloth LaTeX)
+
+`models/active_saccade_jepa.py:ActiveSaccadeJEPA` connects `fovea.py`,
+`saccade.py`, and `jepa_training_head.py:PairedEOSJEPAHead` through the
+trainer's `training_loss` hook. `prep/active_latex.py:LaTeXJEPATask` reads
+local `train-*.parquet` / `test-*.parquet` shards directly (offline; no
+preprocessing or `datasets` install), renders fixed ink-on-canvas tensors, and
+provides deterministic batches. Each loss call makes two augmented MC-sensed
+rollouts of the same formula, uses a causal mean over fixation tokens by
+default, and applies paired InfoNCE with a stop-gradient target rollout.
+
+A ready local config lives at
+`experiments/runs/active-jepa-toy/config.yaml` (its dataset path points at the
+external drive). Check and run it with:
+
+```bash
+torch-python experiments/core/cli.py check experiments/runs/active-jepa-toy/config.yaml
+torch-python experiments/core/cli.py run experiments/runs/active-jepa-toy/config.yaml
+torch-python experiments/core/cli.py status experiments/runs/active-jepa-toy
+```
+
+Change `task.path`, dimensions, and `train_size` / `val_size` in that config for
+another dataset or toy budget. `readout: last|mean|gru` selects the scan summary;
+`stochastic_policy: true` enables reparameterized scanpath exploration (false
+freezes the unused log-standard-deviation head). Watch `val_loss`, `val_jepa_r1`
+(chance is 1 / eval batch size), and `val_jepa_pos_cos`; scanpath length and
+span are also logged. Batch sizes below 2 are rejected because InfoNCE needs
+negatives.
+
 ### The tokenizer (`codetok`)
 
 `experiments/codetok/` is the one tokenizer for these experiments
