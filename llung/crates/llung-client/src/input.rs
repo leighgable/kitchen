@@ -8,6 +8,7 @@
 
 use crate::commands::{
     format_tool_listing, help_text, parse_grant_command, parse_key_command, parse_places_command,
+    parse_runtime_command,
     GrantCommand, KeyCommand,
 };
 use crate::{ClientCore, ClientEvent};
@@ -192,6 +193,15 @@ impl ClientCore {
                     Ok(Some(change)) => self.places_change(change),
                 }
             }
+            "/modelserver" | "/interpreters" => match parse_runtime_command(name, args) {
+                Err(usage) => self.notice(usage),
+                Ok(None) => {
+                    for line in self.runtime_show() {
+                        self.notice(line);
+                    }
+                }
+                Ok(Some(change)) => self.runtime_change(change),
+            },
             "/key" => match parse_key_command(args.trim()) {
                 Err(usage) => self.notice(usage),
                 Ok(KeyCommand::List) => {
@@ -214,9 +224,9 @@ impl ClientCore {
                     return Ok(None);
                 };
                 let answer = match ans {
-                    "y" | "yes" | "once" => agent::permissions::PermissionAnswer::Once,
-                    "always" | "standing" => agent::permissions::PermissionAnswer::Standing,
-                    "n" | "no" | "deny" => agent::permissions::PermissionAnswer::Deny,
+                    "y" | "yes" | "once" => agent_api::permissions::PermissionAnswer::Once,
+                    "always" | "standing" => agent_api::permissions::PermissionAnswer::Standing,
+                    "n" | "no" | "deny" => agent_api::permissions::PermissionAnswer::Deny,
                     _ => {
                         self.notice("usage: /remote <request-id> <y|n|always>");
                         return Ok(None);

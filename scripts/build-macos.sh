@@ -8,15 +8,29 @@
 #
 # What works today on macOS (cargo only):
 #   - TUI/CLI chat peer, p2p, relay, remote agent control + permission
-#     approval (C1–C7): agents run on the Linux host, the Mac drives them.
-#   - wasm tools (runtime-tools bundled below), pdf helper (llung-pdf).
-# What does NOT (plan Track A, not yet implemented):
-#   - Local sandboxed agent tools: seatbelt.rs is the A1 skeleton and
-#     refuses every run (rule 6). LLUNG_SANDBOX=off is the only explicit,
-#     unconfined escape hatch — do not use it on a machine you care about.
-#   - Keychain keys (A6): export LLUNG_<PROVIDER>_API_KEY instead.
-#   - Local models: optional, `brew install llama.cpp` then
-#     `llama-server -m model.gguf --port 9931 -ngl 99` (Metal, A7).
+#     approval (C1–C7).
+#   - Local sandboxed agent tools (bash, python repl, pdf helper) under
+#     Seatbelt (`sandbox-exec`): reads limited to system tools,
+#     Homebrew's software directories and the agent's places; no
+#     network; memory and process-count limits by a polling watchdog.
+#     The python repl uses the `python3` of a saved interpreter
+#     directory, else the one on PATH. Save the venv once from inside
+#     llung:
+#       /interpreters add .venv/python-tool
+#   - wasm tools (runtime-tools bundled below).
+#   - API keys in the login Keychain: `/key set <provider>`. A rebuilt
+#     unsigned binary counts as a new app, so macOS asks before
+#     releasing a stored key; LLUNG_<PROVIDER>_API_KEY skips the Keychain.
+#   - Local models: any OpenAI-compatible server. llama-server on :9931
+#     is the default (`llama-server -m model.gguf --port 9931 -ngl 99`,
+#     Metal); for LM Studio / Ollama save its URL from inside llung,
+#     e.g. `/modelserver url http://localhost:1234/v1`, or export
+#     LLUNG_LLAMA_URL (see README).
+# What does NOT:
+#   - GPU tools (`gpu:torch`, `gpu:futhark`): the macOS sandbox refuses
+#     a GPU policy.
+#   - A pinned runtime: without Nix the sandbox uses host tools and
+#     says so in every tool output ("[sandbox: degraded — …]").
 set -euo pipefail
 
 [ "$(uname -s)" = "Darwin" ] || { echo "error: macOS only (Linux: use the flake)"; exit 1; }
@@ -69,6 +83,7 @@ done
 
 echo
 echo "built: $dist/llung (TUI), $dist/llung-cli"
-echo "note:  local agent tools refuse until plan A2 (Seatbelt) lands;"
-echo "       spawn agents on the Linux host and drive them remotely."
-echo "keys:  export LLUNG_ANTHROPIC_API_KEY=… (Keychain is plan A6)"
+echo "note:  point agents at a Python venv and a model server once, inside llung:"
+echo "       /interpreters add .venv/python-tool"
+echo "       /modelserver url http://localhost:1234/v1"
+echo "keys:  /key set anthropic (Keychain), or export LLUNG_ANTHROPIC_API_KEY=…"

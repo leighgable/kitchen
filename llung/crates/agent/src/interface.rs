@@ -9,18 +9,40 @@ use llung_core::network::message::{AgentResult, ChatMessage};
 use crate::config::{AgentConfig, BackendKind, ThinkingLevel};
 
 mod anthropic;
-pub use anthropic::{ANTHROPIC_COMPRESSOR_MODEL, ANTHROPIC_DEFAULT_MODEL, Anthropic};
+pub use agent_api::models::{
+    ANTHROPIC_COMPRESSOR_MODEL, ANTHROPIC_DEFAULT_MODEL, LLAMA_FALLBACK_MODEL, QWEN_DEFAULT_MODEL,
+    qwen_default_model,
+};
+pub use anthropic::Anthropic;
 
 /// Multimodal input: resolve an attachment's content id to its cached
 /// bytes.
 type MediaLookupFn = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
 
-/// Display fallback for the local llama-server's model id. llama-server
-/// identifies models by their full GGUF path, so this friendly name is
-/// only used until `discover_model()` (or a failed spawn's `probe()`
-/// warning) replaces it with the live id. Override with
-/// `LLUNG_LLAMA_MODEL`.
-pub const LLAMA_FALLBACK_MODEL: &str = "sensenova-9b";
+/// Default port of the local llama-server (`BackendKind::LlamaCpp`).
+pub const LLAMA_DEFAULT_PORT: u16 = 9931;
+
+/// Base URL of the local OpenAI-compatible model server for the
+/// `llamacpp` backend: `LLUNG_LLAMA_URL` when set, else the saved
+/// model-server URL (`settings::model_server_url`), else llama-server
+/// on `LLAMA_DEFAULT_PORT`. The value is the full base, INCLUDING the
+/// `/v1` suffix — e.g. `http://localhost:1234/v1` for LM Studio,
+/// `http://localhost:11434/v1` for Ollama. Only the two
+/// default-construction sites (`from_kind`, `from_config`) read it: an
+/// explicit port passed to `llamacpp(port)` or a spawn line's
+/// `model_url` is never overridden.
+pub fn llama_base_url() -> String {
+    llama_base_url_from(crate::settings::model_server_url())
+}
+
+/// `llama_base_url` for a given override: blank means unset, a
+/// trailing `/` is dropped so `{base}/models` never doubles it.
+pub(crate) fn llama_base_url_from(override_url: Option<String>) -> String {
+    override_url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| format!("http://localhost:{LLAMA_DEFAULT_PORT}/v1"))
+}
 
 /// Fallback model id for SmolVLM — the default history-compressor
 /// model for the llamacpp backend, served by the SAME llama-server as
@@ -33,18 +55,6 @@ pub const SMOLVLM_FALLBACK_MODEL: &str = "smolvlm";
 /// Qwen OpenAI-compatible MaaS endpoint (token plan). Override with
 /// `LLUNG_QWEN_BASE_URL` (e.g. a different region or the DashScope host).
 pub const QWEN_BASE_URL: &str = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1";
-
-/// Default Qwen model id when a spawn line names none. Override with
-/// `LLUNG_QWEN_MODEL`.
-pub const QWEN_DEFAULT_MODEL: &str = "qwen3-max";
-
-/// The default Qwen model id (`LLUNG_QWEN_MODEL` overrides).
-pub fn qwen_default_model() -> String {
-    std::env::var("LLUNG_QWEN_MODEL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| QWEN_DEFAULT_MODEL.into())
-}
 
 /// True for model ids that name a SmolVLM model.
 fn is_smolvlm_id(id: &str) -> bool {
@@ -359,22 +369,25 @@ impl OpenAiCompatible {
         Self::new(format!("http://localhost:{port}/v1"), Self::llama_fallback_model())
     }
 
-    /// Fallback model id for the local llama-server, when the server
-    /// can't be queried (yet). `LLUNG_LLAMA_MODEL` overrides it
-    /// (mirrors `LLM_MODEL` in agent_chat.rs). Discovery at spawn
-    /// (`discover_model`) normally replaces this with the live id —
-    /// llama-server identifies models by their full GGUF path.
+    /// Model id for the local model server before it has been queried:
+    /// `LLUNG_LLAMA_MODEL`, else the saved model id
+    /// (`settings::model`), else `LLAMA_FALLBACK_MODEL`. Discovery at
+    /// spawn (`discover_model`) keeps this id when the server lists it
+    /// and otherwise replaces it with a served one.
     pub fn llama_fallback_model() -> String {
-        std::env::var("LLUNG_LLAMA_MODEL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| LLAMA_FALLBACK_MODEL.into())
+        crate::settings::model().unwrap_or_else(|| LLAMA_FALLBACK_MODEL.into())
     }
 
     /// llama.cpp llama-server on the sensenova-loop fork (the default
     /// local backend): SenseNova U1.5 8B, vision-capable via --mmproj.
     pub fn llamacpp(port: u16) -> Self {
         Self::llama_server(port)
+    }
+
+    /// The `llamacpp` backend as agents get it by default: the local
+    /// server at `llama_base_url()` with `llama_fallback_model()`.
+    pub fn llamacpp_default() -> Self {
+        Self::new(llama_base_url(), Self::llama_fallback_model())
     }
 
     /// SmolVLM on the local llama-server in router mode (same port as
@@ -438,7 +451,7 @@ impl OpenAiCompatible {
 
     pub fn from_kind(kind: BackendKind) -> Self {
         match kind {
-            BackendKind::LlamaCpp => Self::llamacpp(9931),
+            BackendKind::LlamaCpp => Self::llamacpp_default(),
             BackendKind::Lemonade => Self::lemonade(13305),
             BackendKind::Kimi => Self::kimi("kimi-k2-0905-preview", None),
             BackendKind::KimiCoding => Self::kimi_coding("kimi-for-coding", None),
@@ -511,7 +524,7 @@ impl OpenAiCompatible {
                 BackendKind::KimiCoding => Self::kimi_coding(config.model.clone(), config.thinking),
                 BackendKind::Qwen => Self::qwen(config.model.clone()),
                 BackendKind::LlamaCpp => {
-                    let mut backend = Self::llamacpp(9931);
+                    let mut backend = Self::llamacpp_default();
                     // An explicit `model=` on the spawn line overrides
                     // the fallback id (the env override inside
                     // llamacpp() applies only when the config still
@@ -1111,13 +1124,36 @@ mod tests {
     }
 
     #[test]
+    fn llama_base_url_defaults_to_llama_server_and_honours_the_override() {
+        // Unset or blank: llama-server on the default port.
+        assert_eq!(llama_base_url_from(None), "http://localhost:9931/v1");
+        assert_eq!(llama_base_url_from(Some("  ".into())), "http://localhost:9931/v1");
+        // Set: used verbatim (LM Studio, Ollama, a remote box), minus a
+        // trailing slash so `{base}/models` stays well-formed.
+        assert_eq!(
+            llama_base_url_from(Some("http://localhost:1234/v1".into())),
+            "http://localhost:1234/v1"
+        );
+        assert_eq!(
+            llama_base_url_from(Some(" http://localhost:11434/v1/ ".into())),
+            "http://localhost:11434/v1"
+        );
+        // An explicit port is never redirected by the override.
+        assert_eq!(OpenAiCompatible::llamacpp(1).base_url, "http://localhost:1/v1");
+    }
+
+    #[test]
     fn from_config_lamacpp_respects_explicit_model_and_defaults_otherwise() {
         let default = AgentConfig::default();
         assert_eq!(default.backend, BackendKind::LlamaCpp);
         // Default config: the fallback id comes from llamacpp() (env
         // override applies; none is set in the test environment).
         let b = OpenAiCompatible::from_config(&default);
-        assert_eq!(b.base_url, "http://localhost:9931/v1");
+        if std::env::var("LLUNG_LLAMA_URL").is_ok() {
+            eprintln!("LLUNG_LLAMA_URL set in the environment; skipping the default-URL half");
+        } else {
+            assert_eq!(b.base_url, "http://localhost:9931/v1");
+        }
 
         // Explicit model= on the spawn line wins over the fallback.
         let explicit = AgentConfig {

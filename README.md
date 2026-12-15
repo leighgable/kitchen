@@ -15,6 +15,22 @@ locates them (`LLUNG_SENSENOVA_GGUF` / `LLUNG_SENSENOVA_MMPROJ`) and
 serves; the model id is auto-discovered from `/v1/models` at agent
 spawn (`LLUNG_LLAMA_MODEL` overrides the fallback).
 
+Any OpenAI-compatible local server works in place of llama-server: set
+`LLUNG_LLAMA_URL` to its base URL including `/v1` (LM Studio:
+`http://localhost:1234/v1`, Ollama: `http://localhost:11434/v1`). When
+the server lists several models, `LLUNG_LLAMA_MODEL=<id>` picks one;
+servers without llama-server's `/props` get the compact `TOOL` line
+format unless `LLUNG_TOOL_PROTOCOL` says otherwise.
+
+The same three values can be saved instead of exported, which is what
+an app launched without a shell needs: `/modelserver url <url>`,
+`/modelserver model <id>`, `/modelserver protocol <line|xml|hermes>`
+(`reset` in place of a value removes it). `/interpreters add <path>`
+saves a Python venv (or any directory holding an interpreter) whose
+interpreters agents use ahead of the ones on `PATH`. Both are stored in
+`~/.config/llung/runtime.json`; the environment variables win over the
+saved values.
+
 The server runs in llama-server router mode: next to SenseNova it serves
 SmolVLM (`smolvlm` preset, fetched from HF on first start), which
 compresses agent history into a 32k-byte view. Override with
@@ -36,6 +52,18 @@ their workspace). Logs go to `~/.local/state/llung/llung.log`
 (`~/Library/Logs/llung/` on macOS; `LLUNG_LOG_FILE` overrides). The ROCm
 torch research interpreter is devShell-only. The python research env is
 `packages.python-env`.
+
+### The macOS app
+
+`Llung.app` is a SwiftUI front end on the same Rust core, and opens the
+same account as the tui. Build it on a Mac with Xcode and rustup:
+
+    ./scripts/build-macos-app.sh        # → dist/Llung.app
+    open dist/Llung.app
+
+The model server, interpreters, agent places, API keys and relays are
+under Settings (⌘,). Run the app or the tui, not both at once: they
+share one account database.
 
 ### Agent places: workspace, runs, data
 

@@ -10,4 +10,8 @@ data/
 __pycache__/
 .venv/
 experiments/docs/*
-experiments/models/*.md
+experiments/models/*
+.DS_Store
+
+# Build output of scripts/build-macos*.sh
+dist/

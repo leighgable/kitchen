@@ -21,6 +21,7 @@ pub mod agents;
 pub mod commandimpls;
 pub mod completion;
 pub mod input;
+pub mod local;
 pub mod commands;
 pub mod host;
 pub mod network;
@@ -139,16 +140,16 @@ pub struct ClientCore {
     /// same as any remote peer — this is the only peer-specific extra.
     pub agent_cmd_txs: HashMap<String, mpsc::Sender<NetworkCommand>>,
     /// `/grant` commands into each local agent's orchestrator loop.
-    pub agent_grant_txs: HashMap<String, mpsc::Sender<agent::AgentCommand>>,
+    pub agent_grant_txs: HashMap<String, mpsc::Sender<agent_api::AgentCommand>>,
     /// What each local agent is doing (shared with its loop): `/status`
     /// and the status row read it, even while the loop is mid-turn.
-    pub agent_status: HashMap<String, agent::status::StatusHandle>,
+    pub agent_status: HashMap<String, agent_api::status::StatusHandle>,
     /// A permission prompt awaiting the operator's y/Y/n (see
-    /// `agent::permissions::PermissionRequest`). While set, keys are
+    /// `agent_api::permissions::PermissionRequest`). While set, keys are
     /// intercepted by the frontend before any editing.
-    pub pending_perm: Option<agent::permissions::PermissionRequest>,
+    pub pending_perm: Option<agent_api::permissions::PermissionRequest>,
     /// Prompts waiting behind `pending_perm` (concurrent agents).
-    pub perm_queue: VecDeque<agent::permissions::PermissionRequest>,
+    pub perm_queue: VecDeque<agent_api::permissions::PermissionRequest>,
     /// Our account's being_id — presence from the SAME being on a
     /// different machine is one of our other devices; dial it so the
     /// history-exchange protocol can sync the account across devices.
@@ -182,11 +183,11 @@ pub struct ClientCore {
     status_dirty: bool,
     /// Sender half of the local agents' streaming channel; created by
     /// the frontend loop, cloned into every spawned agent.
-    pub stream_tx: Option<mpsc::Sender<agent::AgentStream>>,
+    pub stream_tx: Option<mpsc::Sender<agent_api::AgentStream>>,
     /// Sender half of the app-wide permission channel; cloned into
     /// every spawned agent. Requests arrive on the receiver in the
     /// frontend loop.
-    pub perm_tx: Option<mpsc::Sender<agent::permissions::PermissionRequest>>,
+    pub perm_tx: Option<mpsc::Sender<agent_api::permissions::PermissionRequest>>,
     /// The status row under the input (topic, agents, context length),
     /// recomputed when something relevant changes.
     pub status_line: String,
@@ -395,6 +396,51 @@ impl ClientCore {
         on_branch
     }
 
+    /// Focus the current topic's branch view and return its message
+    /// ids, oldest first: the context chain of the branch cursor, or of
+    /// the topic's tip when no cursor is set. An empty topic clears the
+    /// focus and returns nothing.
+    pub fn focus_topic_view(&mut self, db: &Database) -> Vec<String> {
+        self.ensure_dag(db);
+        let topic = self.current_topic.clone();
+        let resolved = {
+            let dag = self.dag.as_ref().expect("ensured");
+            self.branch_cursors
+                .get(&topic)
+                .cloned()
+                .or_else(|| dag.tip_of(&topic))
+                .map(|focus| {
+                    let ids: Vec<String> =
+                        dag.context_chain(&focus).iter().map(|m| m.id.clone()).collect();
+                    (focus, ids)
+                })
+        };
+        match resolved {
+            Some((focus, ids)) => {
+                self.focus_branch(&topic, focus);
+                ids
+            }
+            None => {
+                self.clear_branch(&topic);
+                Vec::new()
+            }
+        }
+    }
+
+    /// The newest `limit` messages of the current topic's branch view,
+    /// oldest first, and how many older ones the view holds. Focuses
+    /// the view like [`Self::focus_topic_view`].
+    pub fn topic_history(&mut self, db: &Database, limit: usize) -> (Vec<ChatMessage>, usize) {
+        let ids = self.focus_topic_view(db);
+        let earlier = ids.len().saturating_sub(limit);
+        let dag = self.dag.as_ref().expect("ensured");
+        let messages = ids[earlier..]
+            .iter()
+            .filter_map(|id| dag.nodes.get(id).map(|n| n.message.clone()))
+            .collect();
+        (messages, earlier)
+    }
+
     /// Flag the status row stale; the frontend recomputes it on its
     /// tick, coalescing bursts of incoming messages into one recompute.
     pub fn mark_status_dirty(&mut self) {
@@ -417,7 +463,7 @@ impl ClientCore {
     /// calls); the agent's own summaries differ in wording, not in
     /// shape or budget.
     pub fn update_status_line(&mut self, db: &Database) {
-        const CONTEXT_BUDGET: usize = agent::history::DEFAULT_CONTEXT_BUDGET;
+        const CONTEXT_BUDGET: usize = agent_api::models::DEFAULT_CONTEXT_BUDGET;
         self.ensure_dag(db);
         let topic = self.current_topic.clone();
         let ctx = {
@@ -430,7 +476,7 @@ impl ClientCore {
                     let view = dag.context_chain(&focus);
                     let messages: Vec<llung_core::network::message::ChatMessage> =
                         view.iter().map(|m| (*m).clone()).collect();
-                    (view.len(), util::compressed_view_bytes(&messages, CONTEXT_BUDGET))
+                    (view.len(), local::compressed_view_bytes(&messages, CONTEXT_BUDGET))
                 })
         };
         // Agents are appended live at draw time (`agents_status`).
