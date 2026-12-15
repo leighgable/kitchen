@@ -31,7 +31,7 @@
     #   inputs.nixpkgs.follows = "nixpkgs";
     # };
     llama-cpp = {
-      url = "github:blueswhen/llama.cpp/sensenova-loop";
+      url = "github:ggml-org/llama.cpp";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 

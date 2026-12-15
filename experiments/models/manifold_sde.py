@@ -57,7 +57,6 @@ class NeuromodulatedPlasticLinear(nn.Module):
 
         return y, w_fast
 
-
 class PlasticManifoldNeuralSDE(nn.Module):
     """
     Merged Neural SDE combining:
