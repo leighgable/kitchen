@@ -366,7 +366,10 @@ impl OpenAiCompatible {
     }
 
     pub fn llama_server(port: u16) -> Self {
-        Self::new(format!("http://localhost:{port}/v1"), Self::llama_fallback_model())
+        Self::new(
+            format!("http://localhost:{port}/v1"),
+            Self::llama_fallback_model(),
+        )
     }
 
     /// Model id for the local model server before it has been queried:
@@ -453,7 +456,7 @@ impl OpenAiCompatible {
         match kind {
             BackendKind::LlamaCpp => Self::llamacpp_default(),
             BackendKind::Lemonade => Self::lemonade(13305),
-            BackendKind::Kimi => Self::kimi("kimi-k2-0905-preview", None),
+            BackendKind::Ollama => Self::ollama("gemma4:31b", None),
             BackendKind::KimiCoding => Self::kimi_coding("kimi-for-coding", None),
             BackendKind::Qwen => Self::qwen(qwen_default_model()),
             // Anthropic speaks its own Messages API: use
@@ -466,16 +469,16 @@ impl OpenAiCompatible {
     }
 
     /// Moonshot Kimi: OpenAI-compatible chat completions over HTTPS.
-    /// Base URL overridable with `LLUNG_KIMI_BASE_URL` (e.g. the .cn
+    /// Base URL overridable with `LLUNG_OLLAMA_BASE_URL` (e.g. the .cn
     /// endpoint). The API key is NOT resolved here — the caller loads
     /// it via `llung_core::secrets::load_api_key("kimi")` and attaches
     /// it with `with_api_key`, so the key never sits in `AgentConfig`
     /// (which is Debug-printed).
-    pub fn kimi(model: impl Into<String>, thinking: Option<ThinkingLevel>) -> Self {
-        let base = std::env::var("LLUNG_KIMI_BASE_URL")
+    pub fn ollama(model: impl Into<String>, thinking: Option<ThinkingLevel>) -> Self {
+        let base = std::env::var("LLUNG_OLLAMA_BASE_URL")
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://api.moonshot.ai/v1".into());
+            .unwrap_or_else(|| "https://ollama.com/api/chat".into());
         let mut backend = Self::new(base, model);
         backend.thinking = thinking;
         backend
@@ -520,7 +523,7 @@ impl OpenAiCompatible {
         match &config.model_url {
             Some(url) => Self::new(url.clone(), config.model.clone()),
             None => match config.backend {
-                BackendKind::Kimi => Self::kimi(config.model.clone(), config.thinking),
+                BackendKind::Ollama => Self::ollama(config.model.clone(), config.thinking),
                 BackendKind::KimiCoding => Self::kimi_coding(config.model.clone(), config.thinking),
                 BackendKind::Qwen => Self::qwen(config.model.clone()),
                 BackendKind::LlamaCpp => {
@@ -910,7 +913,9 @@ mod tests {
         let url = parts[1]["image_url"]["url"].as_str().unwrap();
         let b64 = url.strip_prefix("data:image/png;base64,").unwrap();
         assert_eq!(
-            base64::engine::general_purpose::STANDARD.decode(b64).unwrap(),
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap(),
             vec![1, 2, 3]
         );
     }
@@ -921,7 +926,10 @@ mod tests {
         // No lookup wired (text-only backend).
         let req = message_to_request(None, &msg);
         assert!(
-            req.content.as_str().unwrap().contains("[image attached: plot.png]"),
+            req.content
+                .as_str()
+                .unwrap()
+                .contains("[image attached: plot.png]"),
             "got: {}",
             req.content
         );
@@ -930,7 +938,12 @@ mod tests {
         let req = message_to_request(Some(&miss), &msg);
         assert!(req.content.as_str().unwrap().contains("[image attached:"));
         // Bytes over the image cap also degrade (never a 5 MB data URL).
-        let big = |_cid: &str| Some(vec![0u8; llung_core::media::image::MAX_MODEL_IMAGE_BYTES + 1]);
+        let big = |_cid: &str| {
+            Some(vec![
+                0u8;
+                llung_core::media::image::MAX_MODEL_IMAGE_BYTES + 1
+            ])
+        };
         let req = message_to_request(Some(&big), &msg);
         assert!(req.content.as_str().unwrap().contains("[image attached:"));
     }
@@ -973,7 +986,11 @@ mod tests {
     /// One-shot SSE stub: streams `chunks` text deltas `gap` apart, then
     /// (unless `stall` is set, in which case it goes silent instead)
     /// `[DONE]`. Like llama-server, headers go out first.
-    async fn sse_stub(chunks: usize, gap: std::time::Duration, stall: Option<std::time::Duration>) -> String {
+    async fn sse_stub(
+        chunks: usize,
+        gap: std::time::Duration,
+        stall: Option<std::time::Duration>,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -986,7 +1003,8 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")
                 .await;
             for i in 0..chunks {
-                let event = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{i} \"}}}}]}}\n\n");
+                let event =
+                    format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{i} \"}}}}]}}\n\n");
                 let _ = socket.write_all(event.as_bytes()).await;
                 tokio::time::sleep(gap).await;
             }
@@ -1016,7 +1034,12 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_streams_fail_with_a_clear_message() {
-        let base = sse_stub(1, std::time::Duration::ZERO, Some(std::time::Duration::from_secs(5))).await;
+        let base = sse_stub(
+            1,
+            std::time::Duration::ZERO,
+            Some(std::time::Duration::from_secs(5)),
+        )
+        .await;
         let backend =
             OpenAiCompatible::with_idle_timeout(base, "m", std::time::Duration::from_secs(1));
         let (tx, _rx) = mpsc::channel(32);
@@ -1111,15 +1134,24 @@ mod tests {
         if std::env::var("LLUNG_LLAMA_MODEL").is_ok() {
             eprintln!("LLUNG_LLAMA_MODEL set in the environment; skipping the default half");
         } else {
-            assert_eq!(OpenAiCompatible::llama_fallback_model(), LLAMA_FALLBACK_MODEL);
+            assert_eq!(
+                OpenAiCompatible::llama_fallback_model(),
+                LLAMA_FALLBACK_MODEL
+            );
             assert_eq!(LLAMA_FALLBACK_MODEL, "sensenova-9b");
         }
         // SAFETY: scoped env override, removed immediately; no other
         // test reads LLUNG_LLAMA_MODEL concurrently in a way that
         // asserts on it (llamacpp() users only need SOME model id).
         unsafe { std::env::set_var("LLUNG_LLAMA_MODEL", "/models/custom.gguf") };
-        assert_eq!(OpenAiCompatible::llama_fallback_model(), "/models/custom.gguf");
-        assert_eq!(OpenAiCompatible::llama_server(1).model, "/models/custom.gguf");
+        assert_eq!(
+            OpenAiCompatible::llama_fallback_model(),
+            "/models/custom.gguf"
+        );
+        assert_eq!(
+            OpenAiCompatible::llama_server(1).model,
+            "/models/custom.gguf"
+        );
         unsafe { std::env::remove_var("LLUNG_LLAMA_MODEL") };
     }
 
@@ -1127,7 +1159,10 @@ mod tests {
     fn llama_base_url_defaults_to_llama_server_and_honours_the_override() {
         // Unset or blank: llama-server on the default port.
         assert_eq!(llama_base_url_from(None), "http://localhost:9931/v1");
-        assert_eq!(llama_base_url_from(Some("  ".into())), "http://localhost:9931/v1");
+        assert_eq!(
+            llama_base_url_from(Some("  ".into())),
+            "http://localhost:9931/v1"
+        );
         // Set: used verbatim (LM Studio, Ollama, a remote box), minus a
         // trailing slash so `{base}/models` stays well-formed.
         assert_eq!(
@@ -1139,7 +1174,10 @@ mod tests {
             "http://localhost:11434/v1"
         );
         // An explicit port is never redirected by the override.
-        assert_eq!(OpenAiCompatible::llamacpp(1).base_url, "http://localhost:1/v1");
+        assert_eq!(
+            OpenAiCompatible::llamacpp(1).base_url,
+            "http://localhost:1/v1"
+        );
     }
 
     #[test]
@@ -1160,7 +1198,10 @@ mod tests {
             model: "/models/exp07.gguf".into(),
             ..Default::default()
         };
-        assert_eq!(OpenAiCompatible::from_config(&explicit).model, "/models/exp07.gguf");
+        assert_eq!(
+            OpenAiCompatible::from_config(&explicit).model,
+            "/models/exp07.gguf"
+        );
     }
 
     #[test]
@@ -1209,7 +1250,11 @@ mod tests {
     fn retry_policy_separates_transient_from_permanent() {
         let base = std::time::Duration::from_millis(100);
         let http = |status, retry_after| -> Box<dyn std::error::Error + Send + Sync> {
-            Box::new(HttpStatusError { status, retry_after, message: String::new() })
+            Box::new(HttpStatusError {
+                status,
+                retry_after,
+                message: String::new(),
+            })
         };
         // Permanent: a retry cannot fix a bad request or a bad key.
         for status in [400, 401, 403, 404] {
@@ -1255,11 +1300,17 @@ mod tests {
                 .await;
         });
         let sent = reqwest::get(format!("http://{addr}/")).await;
-        let err = check(sent, std::time::Duration::from_secs(5)).await.unwrap_err();
+        let err = check(sent, std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
         let typed = err.downcast_ref::<HttpStatusError>().expect("typed");
         assert_eq!(typed.status, 429);
         assert_eq!(typed.retry_after, Some(std::time::Duration::from_secs(3)));
-        assert!(typed.message.contains("rate limited"), "body kept: {}", typed.message);
+        assert!(
+            typed.message.contains("rate limited"),
+            "body kept: {}",
+            typed.message
+        );
     }
 
     struct NoopBackend;
@@ -1312,7 +1363,7 @@ mod tests {
     fn kimi_backend_uses_cloud_endpoint_and_keeps_key_out_of_config() {
         let config = AgentConfig {
             model: "kimi-k2-thinking".into(),
-            backend: BackendKind::Kimi,
+            backend: BackendKind::Ollama,
             thinking: Some(ThinkingLevel::Medium),
             ..Default::default()
         };
@@ -1321,7 +1372,7 @@ mod tests {
         let backend = OpenAiCompatible::from_config(&config);
         assert_eq!(backend.chat_request(&[], true).model, "kimi-k2-thinking");
         // Base URL comes from the env override or the Moonshot default.
-        let default = OpenAiCompatible::kimi("m", None);
+        let default = OpenAiCompatible::ollama("m", None);
         let _ = default;
         let value = serde_json::to_value(backend.chat_request(&[], false)).unwrap();
         assert_eq!(value["thinking"]["budget_tokens"], 8_192);
@@ -1350,7 +1401,11 @@ mod tests {
         let backend = OpenAiCompatible::from_config(&config);
         let req = backend.chat_request(&[], false);
         assert_eq!(req.model, "qwen3-coder-plus");
-        assert!(backend.base_url.ends_with("/compatible-mode/v1"), "{}", backend.base_url);
+        assert!(
+            backend.base_url.ends_with("/compatible-mode/v1"),
+            "{}",
+            backend.base_url
+        );
         // Qwen must NOT receive the Kimi-style budget-token thinking param.
         let value = serde_json::to_value(&req).unwrap();
         assert!(value.get("thinking").is_none_or(|v| v.is_null()), "{value}");
