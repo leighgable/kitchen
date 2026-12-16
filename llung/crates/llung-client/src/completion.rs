@@ -65,12 +65,24 @@ impl Completion {
 /// Esc-dismissal: while the text is unchanged the picker stays hidden
 /// (so a second Esc reaches the app's quit handler).
 pub fn for_input(text: &str, cursor: usize, dismissed_for: &str) -> Option<Completion> {
+    for_input_with_peers(text, cursor, dismissed_for, &[])
+}
+
+/// Same as [`for_input`], with known peers (`being_id`, display name,
+/// relayed flag) available for `/invite` argument completion.
+pub fn for_input_with_peers(
+    text: &str,
+    cursor: usize,
+    dismissed_for: &str,
+    peers: &[(String, String, Option<bool>)],
+) -> Option<Completion> {
     if text == dismissed_for || text.trim().is_empty() {
         return None;
     }
     let (start, end) = token_span(text, cursor);
     let token = &text[start..end];
     file_completion(text, token, start, end)
+        .or_else(|| invite_completion(text, token, start, end, peers))
         .or_else(|| spawn_completion(text, token, start, end))
         .or_else(|| compact_completion(text, token, start, end))
 }
@@ -479,6 +491,109 @@ fn value_picker(
     })
 }
 
+// ---------------------------------------------------------------------------
+// /invite completion: known peers by name or name@id-prefix.
+// ---------------------------------------------------------------------------
+
+fn invite_completion(
+    text: &str,
+    token: &str,
+    start: usize,
+    end: usize,
+    peers: &[(String, String, Option<bool>)],
+) -> Option<Completion> {
+    if peers.is_empty() || text.split(' ').next() != Some("/invite") {
+        return None;
+    }
+    let before: Vec<&str> = text[..start].split(' ').filter(|t| !t.is_empty()).collect();
+    if before.first().copied() != Some("/invite") {
+        return None;
+    }
+    // Once `#topic` is on the line, the remaining tokens are the topic
+    // and its display name — never peer names.
+    if token.starts_with('#') || before.iter().any(|t| t.starts_with('#')) {
+        return None;
+    }
+
+    let (name_frag, id_frag) = match token.rsplit_once('@') {
+        Some((n, p)) => (n, Some(p)),
+        None => (token, None),
+    };
+    let dup = |name: &str| {
+        peers.iter().filter(|(_, n, _)| n.eq_ignore_ascii_case(name)).count() > 1
+    };
+
+    let mut scored: Vec<(u32, &String, &String, &Option<bool>)> = Vec::new();
+    for (id, name, relayed) in peers {
+        let score = match id_frag {
+            Some(p) => {
+                if !p.is_empty() && !id.starts_with(p) {
+                    continue;
+                }
+                if name_frag.is_empty() {
+                    0
+                } else {
+                    fuzzy(name, name_frag)?
+                }
+            }
+            None => match fuzzy(name, token) {
+                Some(s) => s,
+                None if token.len() >= 2 && id.starts_with(token) => u32::MAX / 2,
+                None => continue,
+            },
+        };
+        scored.push((score, id, name, relayed));
+    }
+    if scored.is_empty() {
+        return None;
+    }
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.2.to_lowercase().cmp(&b.2.to_lowercase()))
+            .then(a.1.cmp(b.1))
+    });
+
+    let items: Vec<Item> = scored
+        .into_iter()
+        .map(|(_, id, name, relayed)| {
+            let short = crate::distinct_id_prefix(
+                id,
+                peers.iter().map(|(i, _, _)| i).filter(|i| *i != id),
+                8,
+            );
+            let needs_prefix = dup(name) || id_frag.is_some_and(|p| !p.is_empty());
+            let status = match relayed {
+                Some(true) => "relayed",
+                Some(false) => "direct",
+                None => "offline",
+            };
+            Item {
+                label: if needs_prefix {
+                    format!("{name}@{short}")
+                } else {
+                    name.clone()
+                },
+                detail: format!("{status} · {short}"),
+                replace: if needs_prefix {
+                    format!("{name}@{short} ")
+                } else {
+                    format!("{name} ")
+                },
+                keep_open: false,
+            }
+        })
+        .collect();
+
+    Some(Completion {
+        replace_start: start,
+        replace_end: end,
+        title: "invite · peer".into(),
+        items,
+        selected: 0,
+        enter_accepts: true,
+    })
+}
+
 fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option<Completion> {
     let toks: Vec<&str> = text.split(' ').filter(|t| !t.is_empty()).collect();
     if toks.first().copied() != Some("/agent") || toks.get(1).copied() != Some("spawn") {
@@ -758,10 +873,10 @@ mod tests {
 
     #[test]
     fn model_list_follows_the_typed_backend() {
-        let text = "/agent spawn scout backend=kimi model=";
+        let text = "/agent spawn scout backend=kimi-coding model=";
         let c = for_input(text, text.len(), "").unwrap();
-        assert!(c.title.contains("Ollama"), "{c:?}");
-        assert!(labels(&c).contains(&"kimi-k2-0905-preview"));
+        assert!(c.title.contains("KimiCoding"), "{c:?}");
+        assert!(labels(&c).contains(&"kimi-for-coding"));
 
         let text = "/agent spawn scout backend=claude model=";
         let c = for_input(text, text.len(), "").unwrap();
@@ -982,10 +1097,46 @@ mod tests {
         assert!(!c.items[0].keep_open);
 
         // Model ids follow the backend already typed, agent name or not.
-        let text = "/compact scout backend=kimi model=";
+        let text = "/compact scout backend=Ollama model=";
         let c = for_input(text, text.len(), "").unwrap();
         assert!(c.title.contains("Ollama"), "{c:?}");
-        assert!(labels(&c).contains(&"kimi-k2-0905-preview"));
+        assert!(labels(&c).contains(&"gemma4:31b"));
+    }
+
+    #[test]
+    fn invite_completes_peer_names_and_disambiguates_duplicates() {
+        // Real ed25519 PeerIds share the 8-char `12D3KooW` prefix.
+        let peers = vec![
+            ("12D3KooWaa11".to_string(), "alice".to_string(), Some(true)),
+            ("12D3KooWbb22".to_string(), "Alice".to_string(), Some(false)),
+            ("12D3KooWcc33".to_string(), "plotter".to_string(), None),
+        ];
+
+        // Unique name completes bare; duplicate names carry a key prefix.
+        let text = "/invite plo";
+        let c = for_input_with_peers(text, text.len(), "", &peers).unwrap();
+        assert_eq!(c.title, "invite · peer");
+        assert_eq!(labels(&c), vec!["plotter"]);
+        assert_eq!(c.items[0].replace, "plotter ");
+        assert_eq!(c.items[0].detail, "offline · 12D3KooWc");
+
+        let text = "/invite ali";
+        let c = for_input_with_peers(text, text.len(), "", &peers).unwrap();
+        assert_eq!(labels(&c), vec!["alice@12D3KooWa", "Alice@12D3KooWb"]);
+        assert_eq!(c.items[0].replace, "alice@12D3KooWa ");
+
+        // A `name@prefix` fragment narrows to the matching key.
+        let text = "/invite alice@12D3KooWb";
+        let c = for_input_with_peers(text, text.len(), "", &peers).unwrap();
+        assert_eq!(labels(&c), vec!["Alice@12D3KooWb"]);
+        assert_eq!(c.items[0].detail, "direct · 12D3KooWb");
+
+        // No peer picker once the topic or its display name is being typed.
+        let line = "/invite ali #lab";
+        assert!(for_input_with_peers(line, line.find("ali").unwrap() + 2, "", &peers).is_some());
+        assert!(for_input_with_peers(line, line.len(), "", &peers).is_none());
+        let line = "/invite ali #lab pl";
+        assert!(for_input_with_peers(line, line.len(), "", &peers).is_none());
     }
 
     #[test]
@@ -1057,7 +1208,10 @@ mod tests {
         let backends = spawn_backends();
         assert_eq!(backends.len(), BACKENDS.len());
         assert!(backends.iter().all(|b| !b.models.is_empty()));
-        let kimi = backends.iter().find(|b| b.name == "kimi").expect("kimi");
+        let kimi = backends
+            .iter()
+            .find(|b| b.name == "kimi-coding")
+            .expect("kimi");
         assert_eq!(kimi.key_provider.as_deref(), Some("kimi"));
         let local = backends
             .iter()

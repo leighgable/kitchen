@@ -57,7 +57,8 @@ impl BackendKind {
 
     /// Every keyring provider (`/key list`): model backends, plus
     /// `github` (optional token for web_fetch: rate limits, private repos).
-    pub const KEY_PROVIDERS: &'static [&'static str] = &["kimi", "anthropic", "qwen", "github"];
+    pub const KEY_PROVIDERS: &'static [&'static str] =
+        &["kimi", "anthropic", "qwen", "github", "ollama"];
 
     /// Model id when a spawn line names none.
     pub fn default_model(&self) -> String {
@@ -276,6 +277,8 @@ mod tests {
         // Coding plan shares the same keyring entry as the platform key.
         assert!(BackendKind::KimiCoding.needs_api_key());
         assert_eq!(BackendKind::KimiCoding.key_provider(), Some("kimi"));
+        assert!(BackendKind::Ollama.needs_api_key());
+        assert_eq!(BackendKind::Ollama.key_provider(), Some("ollama"));
         assert!(BackendKind::Anthropic.needs_api_key());
         assert_eq!(BackendKind::Anthropic.key_provider(), Some("anthropic"));
         for kind in [BackendKind::Ollama, BackendKind::Anthropic] {

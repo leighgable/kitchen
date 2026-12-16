@@ -105,6 +105,23 @@ pub fn normalize_topic(raw: &str) -> String {
     }
 }
 
+/// Shortest prefix of `id` (at least `min` chars) that distinguishes
+/// it from every other id in `others`. Ed25519 PeerIds share the
+/// `12D3KooW…` base58 multihash prefix, so a fixed 8-char prefix can
+/// collide across different peers.
+pub fn distinct_id_prefix<'a>(
+    id: &str,
+    others: impl IntoIterator<Item = &'a String>,
+    min: usize,
+) -> String {
+    let others: Vec<&str> = others.into_iter().map(String::as_str).collect();
+    let mut len = min.min(id.len());
+    while len < id.len() && others.iter().any(|o| o.starts_with(&id[..len])) {
+        len += 1;
+    }
+    id[..len].to_string()
+}
+
 /// A peer as the app core knows it. The UI thumbnail cache lives in
 /// the frontend (B1-CLIENT-EXTRACTION.md §2.3).
 #[derive(Clone, Debug)]
@@ -611,43 +628,119 @@ impl ClientCore {
         }
     }
 
-    /// Resolve a peer query (exact name, case-insensitive, or a peer-id
-    /// prefix of at least 4 characters) to a PeerId. Self is excluded.
+    /// Resolve a peer query to a PeerId (the being id in `known_peers`).
+    ///
+    /// Accepted forms:
+    /// - `alice`        — exact (case-insensitive) display name
+    /// - `12D3ab12`     — being-id (or known machine-id) prefix, ≥ 4 chars
+    /// - `alice@12D3ab` — disambiguate duplicate names by id prefix (≥ 2 chars)
+    /// - `@12D3ab12`    — explicit id prefix
+    ///
+    /// Self is excluded. Ambiguous matches suggest `name@prefix` choices.
     pub fn resolve_peer(&self, query: &str) -> std::result::Result<PeerId, String> {
         let q = query.trim();
         if q.is_empty() {
             return Err("empty peer name".into());
         }
 
-        let mut matches: Vec<&String> = self
+        // An exact name wins even if a display name contains '@'.
+        let exact: Vec<&String> = self
             .known_peers
             .iter()
             .filter(|(id, info)| *id != &self.peer_id && info.name.eq_ignore_ascii_case(q))
             .map(|(id, _)| id)
             .collect();
 
-        if matches.is_empty() && q.len() >= 4 {
-            matches = self
-                .known_peers
+        let mut matches: Vec<&String> = if !exact.is_empty() {
+            exact
+        } else {
+            let (name_part, prefix) = match q.rsplit_once('@') {
+                Some((n, p)) => (n, Some(p)),
+                None => (q, None),
+            };
+            let min_prefix = if prefix.is_none() || name_part.is_empty() { 4 } else { 2 };
+            if let Some(p) = prefix {
+                if p.is_empty() {
+                    return Err(format!("missing peer id prefix after '@' in '{q}'"));
+                }
+                if p.len() < min_prefix {
+                    return Err(format!(
+                        "peer id prefix '{p}' too short — use at least {min_prefix} characters"
+                    ));
+                }
+            } else if q.len() < min_prefix {
+                return Err(format!(
+                    "unknown peer '{q}' (or peer id prefix too short — use at least {min_prefix} characters)"
+                ));
+            }
+            self.known_peers
                 .iter()
-                .filter(|(id, _)| *id != &self.peer_id && id.starts_with(q))
+                .filter(|(id, info)| {
+                    if *id == &self.peer_id {
+                        return false;
+                    }
+                    if !name_part.is_empty() && !info.name.eq_ignore_ascii_case(name_part) {
+                        return false;
+                    }
+                    match prefix {
+                        Some(p) => {
+                            id.starts_with(p)
+                                || self
+                                    .machine_beings
+                                    .iter()
+                                    .any(|(m, b)| b == *id && m.starts_with(p))
+                        }
+                        None => true,
+                    }
+                })
                 .map(|(id, _)| id)
-                .collect();
-        }
+                .collect()
+        };
+        matches.sort();
 
         match matches.len() {
-            0 => Err(format!("unknown peer '{q}' — see /peers for who is online")),
+            0 => {
+                if let Some((name, prefix)) = q.rsplit_once('@')
+                    && !name.is_empty()
+                    && self
+                        .known_peers
+                        .iter()
+                        .any(|(id, i)| id.as_str() != self.peer_id && i.name.eq_ignore_ascii_case(name))
+                {
+                    return Err(format!("no '{name}' matches peer id prefix '{prefix}'"));
+                }
+                Err(format!("unknown peer '{q}' — see /peers for who is online"))
+            }
             1 => matches[0]
                 .parse::<PeerId>()
                 .map_err(|e| format!("'{q}' is not a valid peer id: {e}")),
-            _ => Err(format!(
-                "'{q}' is ambiguous — it matches: {}",
-                matches
+            _ => {
+                let mut choices: Vec<String> = matches
                     .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
+                    .map(|id| {
+                        let name = self
+                            .known_peers
+                            .get(*id)
+                            .map(|i| i.name.as_str())
+                            .unwrap_or("?");
+                        let prefix = distinct_id_prefix(
+                            id,
+                            self.known_peers.keys().filter(|o| *o != *id),
+                            8,
+                        );
+                        format!("{name}@{prefix}")
+                    })
+                    .collect();
+                choices.sort_by_key(|c| c.to_lowercase());
+                Err(format!(
+                    "'{q}' is ambiguous — choose with {}",
+                    choices
+                        .iter()
+                        .map(|c| format!("/invite {c}"))
+                        .collect::<Vec<_>>()
+                        .join(" or ")
+                ))
+            }
         }
     }
 
@@ -779,5 +872,64 @@ mod tests {
         assert_eq!(core.chats, vec!["introductions".to_string(), "lab".to_string()]);
         core.join_topic("   ");
         assert_eq!(core.current_topic, "lab", "an empty topic changes nothing");
+    }
+
+    #[test]
+    fn resolve_peer_by_name_and_key_prefix() {
+        let mut core = ClientCore::new(
+            CoreConfig {
+                db_path: "/tmp/x.db".into(),
+                chat_topic: "lab".into(),
+                relays: Vec::new(),
+            },
+            machine(),
+        );
+        let mk_id = || {
+            libp2p::identity::Keypair::generate_ed25519()
+                .public()
+                .to_peer_id()
+                .to_base58()
+        };
+        let alice1 = mk_id();
+        let alice2 = mk_id();
+        let bob = mk_id();
+        for (id, name) in [(&alice1, "Alice"), (&alice2, "alice"), (&bob, "Bob")] {
+            core.known_peers.insert(
+                id.clone(),
+                PeerRecord {
+                    name: name.into(),
+                    avatar_cid: None,
+                    enc_public_key: Some([1; 32]),
+                    relayed: Some(true),
+                },
+            );
+        }
+
+        // Unique names resolve case-insensitively.
+        assert_eq!(core.resolve_peer("BOB").unwrap().to_base58(), bob);
+        // Duplicate names list `name@prefix` disambiguators that go past
+        // the shared `12D3KooW` multihash prefix.
+        let err = core.resolve_peer("alice").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        let p1 = distinct_id_prefix(&alice1, core.known_peers.keys().filter(|o| **o != alice1), 8);
+        let p2 = distinct_id_prefix(&alice2, core.known_peers.keys().filter(|o| **o != alice2), 8);
+        assert!(p1.len() > 8, "test needs two ids sharing 12D3KooW, got {p1}");
+        assert!(err.contains(&format!("Alice@{p1}")), "{err}");
+        assert!(err.contains(&format!("alice@{p2}")), "{err}");
+        // name@prefix picks one duplicate.
+        assert_eq!(
+            core.resolve_peer(&format!("alice@{p2}")).unwrap().to_base58(),
+            alice2
+        );
+        // A machine peer-id prefix resolves through machine_beings.
+        let m = mk_id();
+        core.machine_beings.insert(m.clone(), bob.clone());
+        let mp = distinct_id_prefix(&m, core.known_peers.keys(), 8);
+        assert_eq!(core.resolve_peer(&format!("@{mp}")).unwrap().to_base58(), bob);
+        // Short standalone prefixes are rejected; mismatched prefixes explain why.
+        assert!(core.resolve_peer(&alice1[..3]).unwrap_err().contains("too short"));
+        assert!(core.resolve_peer("bob@zzzz").unwrap_err().contains("no 'bob' matches"));
+        // Self is never a valid invite target.
+        assert!(core.resolve_peer(&core.peer_id.clone()).is_err());
     }
 }

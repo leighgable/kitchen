@@ -252,7 +252,7 @@ pub fn help_text() -> Vec<String> {
     vec![
         "Commands:".into(),
         "  /join #<topic> — switch to a topic (and subscribe)".into(),
-        "  /invite <peer> [peer...] [#<topic>] [display name] — invite peers to a topic (default: current chat)".into(),
+        "  /invite <peer> [peer...] [#<topic>] [display name] — invite peers by name, name@key-prefix, or key prefix (default: current chat)".into(),
         "  /agent spawn <name> [backend=llamacpp|lemonade|kimi|kimi-coding|anthropic|qwen] [model=<id>] [thinking=low|medium|high] — spawn a local agent, then invite it like any peer".into(),
         "  /agent spawn … --save — also record the agent in agents.toml so an always-on host (`llung-cli --headless`) restores it".into(),
         "  /key set kimi|anthropic — store a cloud API key in your login keyring from here (hidden input); /key list · /key delete".into(),

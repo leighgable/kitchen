@@ -258,6 +258,7 @@ mod tests {
     #[test]
     fn env_var_names_per_provider() {
         assert_eq!(env_var_name("ollama"), "LLUNG_OLLAMA_API_KEY");
+        assert_eq!(env_var_name("kimi"), "LLUNG_KIMI_API_KEY");
         assert_eq!(env_var_name("open-router"), "LLUNG_OPEN_ROUTER_API_KEY");
     }
 

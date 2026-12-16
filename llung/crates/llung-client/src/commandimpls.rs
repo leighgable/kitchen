@@ -25,73 +25,153 @@ impl ClientCore {
         let (peer_queries, topic_id, display_name) =
             parse_invite_args(args, &self.current_topic)?;
 
+        let mut local_targets: Vec<String> = Vec::new();
         let mut remote_targets: Vec<PeerId> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut errors: Vec<String> = Vec::new();
 
         for q in &peer_queries {
-            // LOCAL AGENT: by name. It is a peer like any other — we just
-            // also hold its command channel, so tell it to join directly
-            // instead of sending an encrypted DM to itself.
-            if let Some(tx) = self.agent_cmd_txs.get(q) {
+            // Exact local-agent name first, then case-insensitive; a
+            // `name@prefix` or being-id query falls through to resolve_peer.
+            let local = self
+                .agent_cmd_txs
+                .keys()
+                .find(|n| n.as_str() == q)
+                .or_else(|| self.agent_cmd_txs.keys().find(|n| n.eq_ignore_ascii_case(q)))
+                .cloned();
+            let id = match local {
+                Some(name) => Ok(name),
+                None => self.resolve_peer(q).map(|pid| pid.to_base58()),
+            };
+            let id = match id {
+                Ok(id) => id,
+                Err(e) => {
+                    errors.push(e);
+                    continue;
+                }
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+
+            // A local agent's being_id may resolve through known_peers too
+            // (e.g. `plotter@12D3ab`): find the agent whose name matches
+            // the resolved peer record so it joins directly, with no DM.
+            let agent_name = if self.agent_cmd_txs.contains_key(&id) {
+                Some(id.clone())
+            } else {
+                let peer_name = self.known_peers.get(&id).map(|p| p.name.as_str());
+                peer_name.and_then(|pn| {
+                    self.agent_cmd_txs
+                        .keys()
+                        .find(|n| n.eq_ignore_ascii_case(pn))
+                        .cloned()
+                })
+            };
+            if let Some(name) = agent_name {
+                if !local_targets.contains(&name) {
+                    local_targets.push(name);
+                }
+            } else {
+                match id.parse::<PeerId>() {
+                    Ok(pid) => remote_targets.push(pid),
+                    Err(e) => errors.push(format!("'{q}' is not a valid peer id: {e}")),
+                }
+            }
+        }
+
+        // ── Local agents: direct join, no encrypted DM ──
+        for name in &local_targets {
+            // It is a peer like any other — we just also hold its command
+            // channel, so tell it to join directly instead of DMing itself.
+            if let Some(tx) = self.agent_cmd_txs.get(name) {
                 let _ = tx.send(NetworkCommand::SubscribeTopic {
                     topic: IdentTopic::new(&topic_id),
                 }).await;
-                // The network now delivers the topic; the agent LOOP
-                // must also stop filtering it out, or it never answers.
-                if let Some(agent_tx) = self.agent_grant_txs.get(q) {
-                    let _ = agent_tx
-                        .send(agent_api::AgentCommand::JoinTopic { topic: topic_id.clone() })
-                        .await;
-                }
-                // Remembered, so a resumed agent answers here too.
-                if let Some(mut spec) = stored_spawn(db, q) {
-                    if !spec.topics.contains(&topic_id) {
-                        spec.topics.push(topic_id.clone());
-                        let being = db
-                            .agent_spawn_load_all()
-                            .ok()
-                            .and_then(|all| all.into_iter().find(|(n, _, _)| n == q))
-                            .map(|(_, b, _)| b);
-                        if let (Some(being), Ok(json)) = (being, serde_json::to_string(&spec)) {
-                            let _ = db.agent_spawn_save(q, &being, &json);
-                        }
-                    }
-                }
-                continue;
             }
-            // REMOTE PEER: resolve via known_peers / DHT
-            remote_targets.push(self.resolve_peer(q)?);
+            // The network now delivers the topic; the agent LOOP
+            // must also stop filtering it out, or it never answers.
+            if let Some(agent_tx) = self.agent_grant_txs.get(name) {
+                let _ = agent_tx
+                    .send(agent_api::AgentCommand::JoinTopic { topic: topic_id.clone() })
+                    .await;
+            }
+            // Remembered, so a resumed agent answers here too.
+            if let Some(mut spec) = stored_spawn(db, name)
+                && !spec.topics.contains(&topic_id)
+            {
+                spec.topics.push(topic_id.clone());
+                let being = db
+                    .agent_spawn_load_all()
+                    .ok()
+                    .and_then(|all| all.into_iter().find(|(n, _, _)| n == name))
+                    .map(|(_, b, _)| b);
+                if let (Some(being), Ok(json)) = (being, serde_json::to_string(&spec)) {
+                    let _ = db.agent_spawn_save(name, &being, &json);
+                }
+            }
         }
 
         // Plan C3: ONE shared key per topic (reuse the stored one or mint
         // it), so every invitee can read the others. Sealed into the
         // invite DM; the engine seals the topic's gossipsub payloads.
-        let topic_key_hex =
-            llung_core::network::topic_crypto::TopicKey(self.ensure_topic_key(&topic_id)).to_hex();
+        let mut invited_names: Vec<String> = local_targets.clone();
+        if !remote_targets.is_empty() {
+            let topic_key_hex = llung_core::network::topic_crypto::TopicKey(
+                self.ensure_topic_key(&topic_id),
+            )
+            .to_hex();
 
-        // ── Remote peers: encrypted DM invite ──
-        for target in &remote_targets {
-            let id = target.to_base58();
-            let info = self.known_peers.get(&id);
-            let name = info.map(|i| i.name.as_str()).unwrap_or(&id);
-            let Some(pk) = info.and_then(|i| i.enc_public_key) else {
-                return Err(format!("no encryption key for '{name}'"));
-            };
+            // ── Remote peers: encrypted DM invite ──
+            for target in &remote_targets {
+                let id = target.to_base58();
+                let short = crate::distinct_id_prefix(
+                    &id,
+                    self.known_peers.keys().filter(|o| **o != id),
+                    8,
+                );
+                let short = short.as_str();
+                let info = self.known_peers.get(&id);
+                let label = match info.map(|i| i.name.as_str()).filter(|n| !n.is_empty()) {
+                    Some(name) => format!("{name}@{short}"),
+                    None => short.to_string(),
+                };
+                let Some(pk) = info.and_then(|i| i.enc_public_key) else {
+                    errors.push(format!("'{label}': no encryption key yet — wait for their presence"));
+                    continue;
+                };
 
-            let payload = InvitePayload {
-                topic_id: topic_id.clone(),
-                encryption_key: topic_key_hex.clone(),
-                display_name: display_name.clone(),
-                invited_by: self.my_name.clone(),
-                timestamp: chrono::Utc::now().timestamp(),
-            };
-            let json = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
-            let encrypted = encrypt_to_public_key(&pk, &json).map_err(|e| e.to_string())?;
+                let payload = InvitePayload {
+                    topic_id: topic_id.clone(),
+                    encryption_key: topic_key_hex.clone(),
+                    display_name: display_name.clone(),
+                    invited_by: self.my_name.clone(),
+                    timestamp: chrono::Utc::now().timestamp(),
+                };
+                let sent = serde_json::to_vec(&payload)
+                    .map_err(|e| e.to_string())
+                    .and_then(|json| encrypt_to_public_key(&pk, &json).map_err(|e| e.to_string()));
+                let encrypted = match sent {
+                    Ok(enc) => enc,
+                    Err(e) => {
+                        errors.push(format!("'{label}': {e}"));
+                        continue;
+                    }
+                };
 
-            let tx = self.cmd_tx.as_ref().ok_or("network not connected")?;
-            tx.send(NetworkCommand::SendDirectMessage {
-                target: *target,
-                payload: encrypted,
-            }).await.map_err(|e| e.to_string())?;
+                let tx = self.cmd_tx.as_ref().ok_or("network not connected")?;
+                match tx.send(NetworkCommand::SendDirectMessage {
+                    target: *target,
+                    payload: encrypted,
+                }).await {
+                    Ok(()) => invited_names.push(label),
+                    Err(e) => errors.push(format!("'{label}': failed to send invite: {e}")),
+                }
+            }
+        }
+
+        if invited_names.is_empty() {
+            return Err(errors.join("\n"));
         }
 
         // Join the topic ourselves; the frontend re-renders the view
@@ -99,8 +179,14 @@ impl ClientCore {
         self.join_topic(&topic_id);
         self.emit(ClientEvent::TopicJoined { topic: topic_id.clone() });
 
-        let invited_names = peer_queries.join(", ");
-        self.notice(format!("Invited {invited_names} to '{display_name}' — now in #{topic_id}"));
+        let mut msg = format!(
+            "Invited {} to '{display_name}' — now in #{topic_id}",
+            invited_names.join(", ")
+        );
+        for e in errors {
+            msg.push_str(&format!("\n✗ {e}"));
+        }
+        self.notice(msg);
         Ok(())
     }
 
@@ -350,5 +436,147 @@ impl ClientCore {
     /// Run plot_device on prepared arguments.
     pub async fn run_plot(arguments: &str) -> Result<String, String> {
         crate::local::run_tool("plot_device", arguments).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ClientCore, ClientEvent, CoreConfig, PeerRecord};
+    use libp2p::identity::Keypair;
+    use llung_core::identity::machine::MachineIdentity;
+
+    fn test_core(db_path: &str) -> ClientCore {
+        let kp = Keypair::generate_ed25519();
+        let machine = MachineIdentity {
+            peer_id: kp.public().to_peer_id(),
+            keypair: kp,
+            device_name: "test".into(),
+            being_id: String::new(),
+        };
+        ClientCore::new(
+            CoreConfig {
+                db_path: db_path.into(),
+                chat_topic: "introductions".into(),
+                relays: Vec::new(),
+            },
+            machine,
+        )
+    }
+
+    fn temp_db(name: &str) -> (Database, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "llung-invite-{name}-{}-{:?}.db",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let db = Database::open(path.to_str().unwrap()).unwrap();
+        (db, path)
+    }
+
+    #[tokio::test]
+    async fn invite_resolves_names_and_reports_partial_failures() {
+        let (db, path) = temp_db("partial");
+        let mut core = test_core(path.to_str().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        core.cmd_tx = Some(tx);
+
+        let mut mk = |name: &str, enc: bool| {
+            let pid = Keypair::generate_ed25519().public().to_peer_id();
+            core.known_peers.insert(
+                pid.to_base58(),
+                PeerRecord {
+                    name: name.into(),
+                    avatar_cid: None,
+                    enc_public_key: enc.then_some([7; 32]),
+                    relayed: Some(true),
+                },
+            );
+            pid
+        };
+        let alice1 = mk("Alice", true);
+        let _alice2 = mk("Alice", true);
+        let bob = mk("Bob", false);
+
+        // A duplicate name aborts before switching topics, and suggests name@prefix.
+        let err = core.handle_invite_command("alice #lab", &db).await.unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert_eq!(core.current_topic, "introductions");
+
+        // Prefix picks one Alice; Bob (no DM key yet) does not block Alice or the join.
+        let id1 = alice1.to_base58();
+        let prefix = crate::distinct_id_prefix(
+            &id1,
+            core.known_peers.keys().filter(|o| **o != id1),
+            8,
+        );
+        let q = format!("alice@{prefix} bob #lab");
+        core.handle_invite_command(&q, &db).await.unwrap();
+        assert_eq!(core.current_topic, "lab");
+
+        let mut dm_targets = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            if let NetworkCommand::SendDirectMessage { target, .. } = cmd {
+                dm_targets.push(target);
+            }
+        }
+        assert_eq!(dm_targets, vec![alice1]);
+        assert!(!dm_targets.contains(&bob));
+
+        let notices: Vec<String> = core
+            .take_events()
+            .into_iter()
+            .filter_map(|ev| match ev {
+                ClientEvent::Notice(n) => Some(n),
+                _ => None,
+            })
+            .collect();
+        let joined = notices.iter().find(|n| n.contains("Invited")).unwrap();
+        assert!(joined.contains(&format!("Alice@{prefix}")), "{joined}");
+        assert!(joined.contains("✗ 'Bob@"), "{joined}");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn invite_local_agent_case_insensitively_or_by_being_prefix() {
+        let (db, path) = temp_db("agent");
+        let mut core = test_core(path.to_str().unwrap());
+        let (net_tx, mut net_rx) = tokio::sync::mpsc::channel(16);
+        let (grant_tx, mut grant_rx) = tokio::sync::mpsc::channel(16);
+        core.agent_cmd_txs.insert("Plotter".into(), net_tx);
+        core.agent_grant_txs.insert("Plotter".into(), grant_tx);
+        let being_id = Keypair::generate_ed25519().public().to_peer_id().to_base58();
+        core.known_peers.insert(
+            being_id.clone(),
+            PeerRecord {
+                name: "Plotter".into(),
+                avatar_cid: None,
+                enc_public_key: None,
+                relayed: None,
+            },
+        );
+
+        core.handle_invite_command("plotter #plots", &db).await.unwrap();
+        assert!(matches!(
+            net_rx.try_recv(),
+            Ok(NetworkCommand::SubscribeTopic { .. })
+        ));
+        assert!(matches!(
+            grant_rx.try_recv(),
+            Ok(agent_api::AgentCommand::JoinTopic { topic }) if topic == "plots"
+        ));
+
+        // `plotter@<prefix>` resolves through known_peers to the same local agent.
+        core.handle_invite_command(&format!("plotter@{} #plots2", &being_id[..6]), &db)
+            .await
+            .unwrap();
+        assert!(matches!(
+            net_rx.try_recv(),
+            Ok(NetworkCommand::SubscribeTopic { .. })
+        ));
+        assert_eq!(core.current_topic, "plots2");
+
+        std::fs::remove_file(&path).ok();
     }
 }

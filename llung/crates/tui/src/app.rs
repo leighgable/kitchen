@@ -181,10 +181,18 @@ impl App {
     /// completed (typing a filter fragment must not reset the cursor).
     fn refresh_completion(&mut self) {
         let prev = self.completion.take();
-        let mut next = crate::completion::for_input(
+        let peers: Vec<(String, String, Option<bool>)> = self
+            .core
+            .known_peers
+            .iter()
+            .filter(|(id, _)| **id != self.core.peer_id)
+            .map(|(id, info)| (id.clone(), info.name.clone(), info.relayed))
+            .collect();
+        let mut next = crate::completion::for_input_with_peers(
             &self.input.text,
             self.input.cursor,
             &self.completion_dismissed_for,
+            &peers,
         );
         if let (Some(p), Some(n)) = (&prev, &mut next)
             && p.title == n.title
