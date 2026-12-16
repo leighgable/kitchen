@@ -93,6 +93,44 @@ final class LiveCoreTests: XCTestCase {
 
         // The status row names the topic once the core has computed it.
         try await wait(for: "the status row") { model.snapshot?.statusLine.hasPrefix("#app-tests") == true }
+
+        // Returning from the background reconnects without a notice.
+        let before = notices()
+        model.resume()
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(notices(), before)
+    }
+
+    func testRestartReopensTheSameAccount() async throws {
+        // A second model on its own database: the one from setUp stays
+        // unregistered and untouched.
+        let path = directory.appendingPathComponent("restart.db").path
+        let other = AppModel()
+        other.start(.file(path: path, topic: "restart-tests"))
+        defer { other.shutdown() }
+        func wait(_ what: String, _ condition: () -> Bool) async throws {
+            for _ in 0..<500 {
+                if condition() { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTFail("timed out waiting for \(what)")
+            throw CancellationError()
+        }
+        try await wait("the registration request") { other.phase == .needsRegistration }
+        let failure = await other.register(name: "restarter", avatarPath: nil)
+        XCTAssertNil(failure)
+        try await wait("ready") { other.phase == .ready }
+        other.draft = "before the restart"
+        other.send()
+        try await wait("the message") { other.timeline.rows.contains { $0.content == .text("before the restart") } }
+
+        await other.restart(relays: [])
+        XCTAssertNotEqual(other.phase, .ready, "the restart starts over")
+        try await wait("ready again") { other.phase == .ready }
+        try await wait("the history of the same account") {
+            other.timeline.rows.contains { $0.content == .text("before the restart") }
+        }
+        try await wait("the snapshot") { other.snapshot?.myName == "restarter" }
     }
 
     func testAgentCommandsAnswerOnThisPlatform() async throws {

@@ -5,6 +5,8 @@ import SwiftUI
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @Binding var spawning: Bool
+    /// Called after the operator picks or joins a topic.
+    var onTopicChosen: () -> Void = {}
     @State private var newTopic = ""
 
     var body: some View {
@@ -34,6 +36,7 @@ struct SidebarView: View {
                     .onSubmit {
                         model.join(newTopic)
                         newTopic = ""
+                        onTopicChosen()
                     }
             }
 
@@ -93,7 +96,12 @@ struct SidebarView: View {
     private var topicSelection: Binding<String?> {
         Binding(
             get: { model.currentTopic },
-            set: { if let topic = $0 { model.join(topic) } }
+            set: {
+                if let topic = $0 {
+                    model.join(topic)
+                    onTopicChosen()
+                }
+            }
         )
     }
 }

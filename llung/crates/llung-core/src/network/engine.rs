@@ -78,6 +78,11 @@ impl RedialState {
     fn fresh(now: tokio::time::Instant) -> Self {
         Self { attempts: 0, due: now + REDIAL_BACKOFF }
     }
+    /// Due now, with the attempt count and backoff started over.
+    fn restart(&mut self, now: tokio::time::Instant) {
+        self.attempts = 0;
+        self.due = now;
+    }
     /// Consume the deadline: Some(addr-set to dial) when due, otherwise
     /// reschedule with exponential backoff.
     fn take_if_due(&mut self, now: tokio::time::Instant) -> bool {
@@ -372,6 +377,36 @@ impl NetworkEngine {
         self.redials.retain(|_, s| s.attempts <= MAX_REDIAL_ATTEMPTS);
     }
 
+    /// `NetworkCommand::Reconnect`.
+    fn reconnect(&mut self) {
+        for addr in self.relay_addrs.clone() {
+            let mut base = addr.clone();
+            let Some(libp2p::multiaddr::Protocol::P2p(relay_peer)) = base.pop() else {
+                continue;
+            };
+            if self.connected.contains(&relay_peer) {
+                self.request_reservation(&addr);
+            } else if let Err(e) = self.swarm.dial(addr.clone()) {
+                tracing::debug!(%addr, "relay dial on reconnect failed: {e}");
+            }
+        }
+        let now = tokio::time::Instant::now();
+        for state in self.redials.values_mut() {
+            state.restart(now);
+        }
+        self.run_redials();
+        let peers: Vec<PeerId> = self
+            .connected
+            .iter()
+            .copied()
+            .filter(|p| !self.relays.contains(p))
+            .collect();
+        for peer in peers {
+            self.synced.retain(|(p, _)| *p != peer);
+            self.trigger_history_sync(peer);
+        }
+    }
+
     /// Seal a payload for a topic if we hold its key (plan C3); otherwise
     /// pass it through unchanged (public topic). The topic hash is the
     /// AAD, so a ciphertext cannot be replayed into another topic.
@@ -414,6 +449,7 @@ impl NetworkEngine {
                     tracing::warn!("Dial failed: {e}");
                 }
             }
+            NetworkCommand::Reconnect => self.reconnect(),
             NetworkCommand::GetListenAddrs { responder } => {
                 let _ = responder.send(self.swarm.listeners().cloned().collect());
             }
@@ -1218,5 +1254,23 @@ impl NetworkEngine {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restarted_redial_is_due_now_with_a_fresh_backoff() {
+        let now = tokio::time::Instant::now();
+        let mut state = RedialState::fresh(now);
+        assert!(!state.take_if_due(now), "a fresh state waits for its backoff");
+        state.attempts = MAX_REDIAL_ATTEMPTS;
+        state.due = now + REDIAL_MAX_BACKOFF;
+        state.restart(now);
+        assert!(state.take_if_due(now));
+        assert_eq!(state.attempts, 1);
+        assert_eq!(state.due, now + REDIAL_BACKOFF * 2);
     }
 }

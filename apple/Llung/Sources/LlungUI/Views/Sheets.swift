@@ -1,6 +1,9 @@
 import LlungKit
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+import PhotosUI
+#endif
 
 /// First launch: the account's display name and optional picture.
 struct RegistrationView: View {
@@ -8,12 +11,40 @@ struct RegistrationView: View {
     @State private var name = ""
     @State private var avatarPath: String?
     @State private var choosingAvatar = false
+    #if os(iOS)
+    @State private var choosingPhoto = false
+    @State private var photo: PhotosPickerItem?
+    #endif
     @State private var working = false
     @State private var failure: String?
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespaces) }
 
     var body: some View {
+        layout
+            .fileImporter(isPresented: $choosingAvatar, allowedContentTypes: [.image]) { result in
+                if case let .success(url) = result {
+                    avatarPath = pickedPath(url)
+                }
+            }
+            #if os(iOS)
+            .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
+            .onChange(of: photo) {
+                guard let item = photo else { return }
+                photo = nil
+                Task {
+                    if let path = await savePickedPhoto(item) {
+                        avatarPath = path
+                    } else {
+                        failure = "The photo could not be loaded."
+                    }
+                }
+            }
+            #endif
+    }
+
+    #if os(macOS)
+    private var layout: some View {
         VStack(spacing: 18) {
             Text("Welcome to llung")
                 .font(.largeTitle)
@@ -21,45 +52,87 @@ struct RegistrationView: View {
             Text("Pick the name other people and agents will see.")
                 .foregroundStyle(.secondary)
             Form {
-                TextField("Name", text: $name)
-                    .onSubmit(register)
-                LabeledContent("Picture") {
-                    HStack {
-                        Text(avatarPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "None")
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Button("Choose…") { choosingAvatar = true }
-                        if avatarPath != nil {
-                            Button("Remove") { avatarPath = nil }
-                        }
-                    }
-                }
+                nameField
+                pictureRow
             }
             .formStyle(.columns)
             .frame(maxWidth: 420)
             if let failure {
-                Label(failure, systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
+                failureLabel(failure)
             }
-            Button(action: register) {
-                if working {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Text("Create Account")
-                }
-            }
-            .keyboardShortcut(.defaultAction)
-            .disabled(trimmedName.isEmpty || working)
+            createButton
         }
         .padding(40)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .fileImporter(isPresented: $choosingAvatar, allowedContentTypes: [.image]) { result in
-            if case let .success(url) = result {
-                avatarPath = pickedPath(url)
+    }
+    #else
+    private var layout: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    nameField
+                    pictureRow
+                } footer: {
+                    Text("The name other people and agents will see.")
+                }
+                if let failure {
+                    Section { failureLabel(failure) }
+                }
+                Section {
+                    createButton.frame(maxWidth: .infinity)
+                }
+            }
+            .navigationTitle("Welcome to llung")
+        }
+    }
+    #endif
+
+    private var nameField: some View {
+        TextField("Name", text: $name)
+            .onSubmit(register)
+            #if os(iOS)
+            .textContentType(.nickname)
+            #endif
+    }
+
+    private var pictureRow: some View {
+        LabeledContent("Picture") {
+            HStack {
+                Text(avatarPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "None")
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                #if os(iOS)
+                Menu("Choose…") {
+                    Button("Photo Library") { choosingPhoto = true }
+                    Button("Files") { choosingAvatar = true }
+                }
+                #else
+                Button("Choose…") { choosingAvatar = true }
+                #endif
+                if avatarPath != nil {
+                    Button("Remove") { avatarPath = nil }
+                }
             }
         }
+    }
+
+    private func failureLabel(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle")
+            .foregroundStyle(.red)
+            .textSelection(.enabled)
+    }
+
+    private var createButton: some View {
+        Button(action: register) {
+            if working {
+                ProgressView().controlSize(.small)
+            } else {
+                Text("Create Account")
+            }
+        }
+        .keyboardShortcut(.defaultAction)
+        .disabled(trimmedName.isEmpty || working)
     }
 
     private func register() {
@@ -154,7 +227,7 @@ struct PermissionSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 520)
+        .macWidth(520)
         .interactiveDismissDisabled()
     }
 }
@@ -187,7 +260,7 @@ struct KeySheet: View {
             }
         }
         .padding(20)
-        .frame(width: 420)
+        .macWidth(420)
     }
 
     private func save() {
@@ -264,7 +337,7 @@ struct SpawnSheet: View {
                 Toggle("Restore on an always-on host", isOn: $save)
                     .help("Also record the agent in agents.toml, which llung-cli --headless restores")
             }
-            .formStyle(.columns)
+            .formStyle(.platformDefault)
 
             if let missingKey {
                 HStack {
@@ -301,7 +374,7 @@ struct SpawnSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 540)
+        .macWidth(540)
         .onChange(of: backend) { model_ = "" }
         .task {
             keys = await model.keyStatus()

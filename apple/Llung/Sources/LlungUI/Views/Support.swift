@@ -20,6 +20,34 @@ extension Font {
     static let chatMono = Font.system(.callout, design: .monospaced)
 }
 
+extension FormStyle where Self == PlatformFormStyle {
+    /// Labels beside their fields on macOS; grouped rows elsewhere.
+    static var platformDefault: PlatformFormStyle { PlatformFormStyle() }
+}
+
+struct PlatformFormStyle: FormStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        #if os(macOS)
+        Form(configuration).formStyle(.columns)
+        #else
+        Form(configuration).formStyle(.grouped)
+        #endif
+    }
+}
+
+extension View {
+    /// A fixed width on macOS, where sheets size to their content.
+    /// Elsewhere the system sizes the sheet.
+    @ViewBuilder
+    func macWidth(_ width: CGFloat) -> some View {
+        #if os(macOS)
+        frame(width: width)
+        #else
+        self
+        #endif
+    }
+}
+
 /// A file URL's path, with access to it opened when the URL is
 /// security-scoped.
 func pickedPath(_ url: URL) -> String {

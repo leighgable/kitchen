@@ -570,6 +570,10 @@ the server at the saved URL lists; there is no supervisor. See
 - wasm tools on iOS (later, if ever): wasmtime cannot JIT there, so use
   its Pulley interpreter target.
 
+As built: the Xcode project `apple/LlungApp` (iOS and iPadOS) on the
+shared `LlungUI` views; `reconnect` on return from the background. No
+pause on background: iOS suspends the process. See `B5-NOTES.md`.
+
 ---
 
 ## Track C — Networking and remote operation

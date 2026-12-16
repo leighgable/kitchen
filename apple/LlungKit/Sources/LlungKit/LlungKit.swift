@@ -145,6 +145,13 @@ public final class LlungClient: @unchecked Sendable {
         try raw.requestHistory(limit: limit)
     }
 
+    /// Reconnect now, after the app was suspended: dial the relays,
+    /// retry dropped peers and sync history again. Merged messages
+    /// arrive as a `historyMerged` event.
+    public func reconnect() throws {
+        try raw.reconnect()
+    }
+
     /// The bytes of a cached image (avatar or attachment), or `nil`
     /// when the cache does not hold `cid`. Blocks until the core
     /// answers: call it off the main thread.

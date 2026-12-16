@@ -2,6 +2,7 @@ use crate::avatar::{decode_attachment, decode_avatar_hex, fallback_avatar, rende
 use crate::prefix_text::PrefixText;
 use crate::registration_panel::RegistrationPanel;
 use crate::{chat_panel::ChatPanel, taffy_ui::TaffyUi};
+use llung_client::branch::BranchOutcome;
 use llung_client::{ClientCore, ClientEvent, ViewDisposition};
 use llung_client::input::{FrontendAction, Sidebar};
 use core::option::Option::None;
@@ -553,187 +554,14 @@ impl App {
         self.chat_panel.jump_to_bottom();
     }
 
-    /// `/branch` — navigate and fork the chat tree. The tree itself is
-    /// the per-topic subgraph of the message DAG (already persisted);
-    /// this command only moves the view focus:
-    ///
-    ///   /branch            where am I?
-    ///   /branch <n>        focus the message n-back on this branch;
-    ///                      Enter then forks at it
-    ///   /branch up         focus the parent message
-    ///   /branch down       focus the greatest child (toward a tip)
-    ///   /branch next|prev  switch to a sibling branch at the same fork
-    ///   /branch tip        release the focus; follow the newest branch
+    /// `/branch <args>`: run the shared navigation, then show its note
+    /// or re-render the moved view.
     fn handle_branch_command(&mut self, args: &str, db: &Database) {
-        self.core.ensure_dag(db);
-        let topic = self.core.current_topic.clone();
-        let arg = args.trim();
-
-        // Phase 1: read-only computation against the cached DAG (the
-        // old code ran `db.load_dag()` — a full table rescan per
-        // command — the research-scale lag all over again).
-        enum BranchAction {
-            Note(String),
-            Tip,
-            Move(Option<String>, &'static str),
-        }
-        let action = {
-            let Some(dag) = self.core.dag.as_ref() else {
-                self.chat_panel.push(
-                    "system".into(), "system".into(),
-                    "branch: failed to load chat history".into(),
-                    None, None,
-                );
-                return;
-            };
-            let focus = self.core.branch_cursors
-                .get(&topic)
-                .cloned()
-                .or_else(|| dag.tip_of(&topic));
-
-            match arg {
-                "" => {
-                    if let Some(f) = focus {
-                        let view = dag.context_chain(&f);
-                        let n = view.len();
-                        let options = dag.branch_options(&f);
-                        let sib = if options.len() > 1 {
-                            format!(" · {} branches at this fork", options.len())
-                        } else {
-                            String::new()
-                        };
-                        let newest = if dag.tip_of(&topic).as_deref() == Some(f.as_str()) {
-                            ""
-                        } else {
-                            " · NOT the newest branch"
-                        };
-                        let preview: String = dag.nodes.get(&f).map(|node| {
-                            let c: String = node
-                                .message
-                                .content
-                                .chars()
-                                .filter(|c| *c != '\n')
-                                .take(40)
-                                .collect();
-                            format!(" — at: \"{c}\"")
-                        })
-                        .unwrap_or_default();
-                        BranchAction::Note(format!(
-                            "⎇ {n} message{s} up from the root{sib}{newest}{preview}",
-                            s = if n == 1 { "" } else { "s" }))
-                    } else {
-                        BranchAction::Note(format!("branch: no history in #{topic}"))
-                    }
-                }
-                "tip" => BranchAction::Tip,
-                "up" => {
-                    let parent = focus
-                        .as_ref()
-                        .and_then(|f| dag.nodes.get(f))
-                        .and_then(|n| n.message.parent_id.clone());
-                    BranchAction::Move(parent, "already at the root message")
-                }
-                "down" => {
-                    // The most recent child (timestamp, then hash as the
-                    // deterministic tie-break): drifts back toward the live
-                    // end of the conversation after an `up`.
-                    let child = focus.as_ref().and_then(|f| {
-                        dag.nodes.get(f).map(|n| {
-                            n.children
-                                .iter()
-                                .filter(|c| dag.nodes[*c].message.topic == topic)
-                                .max_by_key(|c| {
-                                    (
-                                        dag.nodes[*c].message.timestamp,
-                                        dag.nodes[*c].hash,
-                                        (*c).clone(),
-                                    )
-                                })
-                                .cloned()
-                        })
-                    });
-                    BranchAction::Move(child.flatten(), "already at the end of this branch")
-                }
-                "next" | "prev" => {
-                    if let Some(f) = focus {
-                        let options = dag.branch_options(&f);
-                        match options.iter().position(|o| o == &f) {
-                            Some(idx) => {
-                                let delta = if arg == "next" { 1isize } else { -1 };
-                                let new_idx = idx as isize + delta;
-                                if new_idx < 0 || new_idx as usize >= options.len() {
-                                    BranchAction::Note(format!(
-                                        "branch: no {} sibling ({} branches at this fork)",
-                                        arg,
-                                        options.len()
-                                    ))
-                                } else {
-                                    BranchAction::Move(
-                                        Some(options[new_idx as usize].clone()),
-                                        "unreachable",
-                                    )
-                                }
-                            }
-                            None => BranchAction::Note(
-                                "branch: focus lost — /branch tip to refollow".into()),
-                        }
-                    } else {
-                        BranchAction::Note("branch: no history in this topic".into())
-                    }
-                }
-                other => match other.parse::<usize>() {
-                    Ok(n) => {
-                        if let Some(f) = focus {
-                            // Count back over the rendered view (what you see),
-                            // not the bare ancestor chain.
-                            let view = dag.context_chain(&f);
-                            if n >= view.len() {
-                                BranchAction::Note(format!(
-                                    "branch: only {} message{s} in this view",
-                                    view.len(),
-                                    s = if view.len() == 1 { "" } else { "s" }))
-                            } else {
-                                BranchAction::Move(
-                                    Some(view[view.len() - 1 - n].id.clone()),
-                                    "unreachable",
-                                )
-                            }
-                        } else {
-                            BranchAction::Note("branch: no history in this topic".into())
-                        }
-                    }
-                    Err(_) => BranchAction::Note(
-                        "Usage: /branch [n|up|down|next|prev|tip]".into()),
-                },
-            }
-        };
-
-        // Phase 2: apply.
-        match action {
-            BranchAction::Note(text) => {
+        match self.core.branch_command(args, db) {
+            BranchOutcome::Note(text) => {
                 self.chat_panel.push("system".into(), "system".into(), text, None, None);
             }
-            BranchAction::Tip => {
-                self.core.clear_branch(&topic);
-                self.render_topic_view(db);
-            }
-            BranchAction::Move(target, err) => self.branch_move(db, target, err),
-        }
-    }
-
-    /// Move the branch focus and re-render; `None` means the move was
-    /// invalid (`err` tells the user why).
-    fn branch_move(&mut self, db: &Database, new_focus: Option<String>, err: &str) {
-        if let Some(f) = new_focus {
-            let topic = self.core.current_topic.clone();
-            self.core.focus_branch(&topic, f);
-            self.render_topic_view(db);
-        } else {
-            self.chat_panel.push(
-                "system".into(), "system".into(),
-                format!("branch: {err}"),
-                None, None,
-            );
+            BranchOutcome::Moved => self.render_topic_view(db),
         }
     }
 
