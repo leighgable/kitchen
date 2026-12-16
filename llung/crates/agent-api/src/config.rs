@@ -10,10 +10,8 @@ pub enum BackendKind {
     LlamaCpp,
     /// Lemonade server (OpenAI-compatible) on port 13305.
     Lemonade,
-    /// Moonshot's Kimi models over HTTPS (api.moonshot.ai/v1).
-    /// Platform API keys only — a "Kimi for Coding" subscription key
-    /// is NOT valid here (it gets 401 Invalid Authentication).
-    Kimi,
+    // Ollama API human-coded attempt!
+    Ollama,
     /// "Kimi for Coding" subscription endpoint (api.kimi.com/coding/v1).
     /// Same keyring provider as `Kimi` ("kimi"), different host and
     /// model namespace (e.g. `kimi-for-coding`).
@@ -33,7 +31,7 @@ impl BackendKind {
         match s.to_ascii_lowercase().replace(['.', '_', '-'], "").as_str() {
             "llamacpp" | "llama" => Some(Self::LlamaCpp),
             "lemonade" => Some(Self::Lemonade),
-            "kimi" | "moonshot" => Some(Self::Kimi),
+            "ollama" => Some(Self::Ollama),
             "kimicoding" | "kimiforcoding" | "kfc" => Some(Self::KimiCoding),
             "anthropic" | "claude" => Some(Self::Anthropic),
             "qwen" | "qwencloud" | "dashscope" | "tongyi" => Some(Self::Qwen),
@@ -49,7 +47,8 @@ impl BackendKind {
     /// The provider name used for key storage/lookup (`llung_core::secrets`).
     pub fn key_provider(&self) -> Option<&'static str> {
         match self {
-            BackendKind::Kimi | BackendKind::KimiCoding => Some("kimi"),
+            BackendKind::KimiCoding => Some("kimi"),
+            BackendKind::Ollama => Some("ollama"),
             BackendKind::Anthropic => Some("anthropic"),
             BackendKind::Qwen => Some("qwen"),
             BackendKind::LlamaCpp | BackendKind::Lemonade => None,
@@ -63,7 +62,7 @@ impl BackendKind {
     /// Model id when a spawn line names none.
     pub fn default_model(&self) -> String {
         match self {
-            BackendKind::Kimi => "kimi-k2-0905-preview".into(),
+            BackendKind::Ollama => "gemma4:31b".into(),
             BackendKind::KimiCoding => "kimi-for-coding".into(),
             BackendKind::Anthropic => crate::models::ANTHROPIC_DEFAULT_MODEL.into(),
             BackendKind::Qwen => crate::models::qwen_default_model(),
@@ -170,12 +169,20 @@ impl ModelProfile {
             // shape (latest result + one-line step summaries, 4k results,
             // 32 KB history, 8 steps) made it re-run tools it couldn't
             // see the output of and stop mid-task (cad session, Nov 30).
-            BackendKind::Anthropic | BackendKind::KimiCoding | BackendKind::Qwen => Self::frontier(),
+            BackendKind::Anthropic | BackendKind::KimiCoding | BackendKind::Qwen => {
+                Self::frontier()
+            }
             // The platform Kimi models keep the small-model shape they
             // were tuned with.
-            BackendKind::LlamaCpp | BackendKind::Lemonade | BackendKind::Kimi => Self::small_model(),
+            BackendKind::LlamaCpp | BackendKind::Lemonade | BackendKind::Ollama => {
+                Self::small_model()
+            }
         };
-        let env = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let env = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        };
         if let Some(bytes) = env("LLUNG_CONTEXT_BUDGET").filter(|b| *b > 0) {
             profile.context_budget = bytes as usize;
         }
@@ -239,30 +246,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_parsing_includes_kimi() {
-        assert_eq!(BackendKind::parse("kimi"), Some(BackendKind::Kimi));
-        assert_eq!(BackendKind::parse("Moonshot"), Some(BackendKind::Kimi));
+    fn backend_parsing_includes_ollama() {
+        assert_eq!(BackendKind::parse("ollama"), Some(BackendKind::Ollama));
         assert_eq!(BackendKind::parse("llama.cpp"), Some(BackendKind::LlamaCpp));
         assert_eq!(BackendKind::parse("lemonade"), Some(BackendKind::Lemonade));
-        assert_eq!(BackendKind::parse("kimi-coding"), Some(BackendKind::KimiCoding));
-        assert_eq!(BackendKind::parse("KimiForCoding"), Some(BackendKind::KimiCoding));
-        assert_eq!(BackendKind::parse("anthropic"), Some(BackendKind::Anthropic));
+        assert_eq!(
+            BackendKind::parse("kimi-coding"),
+            Some(BackendKind::KimiCoding)
+        );
+        assert_eq!(
+            BackendKind::parse("KimiForCoding"),
+            Some(BackendKind::KimiCoding)
+        );
+        assert_eq!(
+            BackendKind::parse("anthropic"),
+            Some(BackendKind::Anthropic)
+        );
         assert_eq!(BackendKind::parse("Claude"), Some(BackendKind::Anthropic));
         assert_eq!(BackendKind::parse("openai"), None);
     }
 
     #[test]
+    fn ollama_needs_a_stored_key() {
+        assert!(BackendKind::Ollama.needs_api_key());
+        assert_eq!(BackendKind::Ollama.key_provider(), Some("ollama"));
+    }
+    #[test]
     fn kimi_needs_a_stored_key() {
-        assert!(BackendKind::Kimi.needs_api_key());
-        assert_eq!(BackendKind::Kimi.key_provider(), Some("kimi"));
         // Coding plan shares the same keyring entry as the platform key.
         assert!(BackendKind::KimiCoding.needs_api_key());
         assert_eq!(BackendKind::KimiCoding.key_provider(), Some("kimi"));
         assert!(BackendKind::Anthropic.needs_api_key());
         assert_eq!(BackendKind::Anthropic.key_provider(), Some("anthropic"));
-        for kind in [BackendKind::Kimi, BackendKind::Anthropic] {
+        for kind in [BackendKind::Ollama, BackendKind::Anthropic] {
             let provider = kind.key_provider().unwrap();
-            assert!(BackendKind::KEY_PROVIDERS.contains(&provider), "{provider} unlisted");
+            assert!(
+                BackendKind::KEY_PROVIDERS.contains(&provider),
+                "{provider} unlisted"
+            );
         }
         assert!(!BackendKind::LlamaCpp.needs_api_key());
         assert_eq!(BackendKind::LlamaCpp.key_provider(), None);
@@ -270,20 +291,37 @@ mod tests {
 
     #[test]
     fn profiles_follow_the_backend() {
-        if std::env::var("LLUNG_CONTEXT_BUDGET").is_ok() || std::env::var("LLUNG_MAX_TOOL_STEPS").is_ok() {
+        if std::env::var("LLUNG_CONTEXT_BUDGET").is_ok()
+            || std::env::var("LLUNG_MAX_TOOL_STEPS").is_ok()
+        {
             return; // overrides set in this environment
         }
-        assert_eq!(ModelProfile::for_backend(BackendKind::Anthropic), ModelProfile::frontier());
-        assert_eq!(ModelProfile::for_backend(BackendKind::KimiCoding), ModelProfile::frontier());
+        assert_eq!(
+            ModelProfile::for_backend(BackendKind::Anthropic),
+            ModelProfile::frontier()
+        );
+        assert_eq!(
+            ModelProfile::for_backend(BackendKind::KimiCoding),
+            ModelProfile::frontier()
+        );
         assert!(
             ModelProfile::for_backend(BackendKind::KimiCoding).see_own_images,
             "kimi-for-coding is multimodal: it sees its own plots/renders"
         );
-        assert_eq!(ModelProfile::for_backend(BackendKind::Kimi), ModelProfile::small_model());
-        assert_eq!(ModelProfile::for_backend(BackendKind::LlamaCpp), ModelProfile::small_model());
+        assert_eq!(
+            ModelProfile::for_backend(BackendKind::Ollama),
+            ModelProfile::small_model()
+        );
+        assert_eq!(
+            ModelProfile::for_backend(BackendKind::LlamaCpp),
+            ModelProfile::small_model()
+        );
         let f = ModelProfile::frontier();
         assert!(f.context_budget > ModelProfile::small_model().context_budget);
-        assert!(f.transcript_chars >= f.tool_feedback_chars, "one result must fit the transcript");
+        assert!(
+            f.transcript_chars >= f.tool_feedback_chars,
+            "one result must fit the transcript"
+        );
     }
 
     #[test]

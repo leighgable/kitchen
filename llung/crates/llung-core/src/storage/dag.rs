@@ -259,13 +259,19 @@ impl ChatDag {
             .collect()
     }
 
-    /// The tip an unfocused view follows: the leaf with the greatest
-    /// (hash, id). Deterministic on purpose — the same choice every peer
-    /// computes, independent of wall clocks (see the module header).
+    /// The tip an unfocused view follows: the newest leaf by the signed
+    /// message timestamp, with (hash, id) as deterministic tie-breaks.
+    /// Hash-first selection made a restart jump to an arbitrary old tool
+    /// branch whenever a turn left several sibling leaves. Timestamps do
+    /// not affect node identity or canonical ordering, only this default
+    /// view; equal timestamps still converge independently of arrival order.
     pub fn tip_of(&self, topic: &str) -> Option<String> {
         self.leaves_of(topic)
             .into_iter()
-            .max_by_key(|id| (self.nodes[*id].hash, (*id).clone()))
+            .max_by_key(|id| {
+                let node = &self.nodes[*id];
+                (node.message.timestamp, node.hash, (*id).clone())
+            })
             .cloned()
     }
 
@@ -558,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn tip_is_the_greatest_leaf_and_siblings_share_a_parent() {
+    fn tip_is_a_deterministic_leaf_and_siblings_share_a_parent() {
         let mut dag = ChatDag::new();
         dag.insert(msg("a", "t", None, "root"));
         dag.insert(msg("b", "t", Some("a"), "main"));
@@ -582,6 +588,47 @@ mod tests {
 
     fn tip_of_view(dag: &ChatDag, topic: &str) -> String {
         dag.tip_of(topic).unwrap()
+    }
+
+    #[test]
+    fn reload_defaults_to_the_newest_leaf_not_the_greatest_hash() {
+        let root = msg("root", "t", None, "root");
+        let mut old = msg("old", "t", Some("root"), "old tool response");
+        old.kind = MessageKind::Agent;
+        old.timestamp = 10;
+        let mut latest = msg("latest", "t", Some("root"), "latest agent reply");
+        latest.kind = MessageKind::Agent;
+        latest.timestamp = 20;
+
+        // A fresh DAG is what the TUI builds on restart, with no live
+        // branch cursor left to follow the reply that just arrived.
+        let reloaded = ChatDag::build_from_flat_list(vec![latest.clone(), old.clone(), root]);
+        assert!(
+            reloaded.nodes["old"].hash > reloaded.nodes["latest"].hash,
+            "fixture must make the old hash-first choice differ from the newest"
+        );
+        assert_eq!(reloaded.tip_of("t").as_deref(), Some("latest"));
+        assert!(
+            reloaded
+                .context_chain("latest")
+                .iter()
+                .any(|m| m.id == "latest"),
+            "the newest reply must be visible in the rebuilt view"
+        );
+
+        // Arrival order must not matter when timestamps tie.
+        latest.timestamp = old.timestamp;
+        let a = ChatDag::build_from_flat_list(vec![
+            old.clone(),
+            latest.clone(),
+            reloaded.nodes["root"].message.clone(),
+        ]);
+        let b = ChatDag::build_from_flat_list(vec![
+            latest,
+            old,
+            reloaded.nodes["root"].message.clone(),
+        ]);
+        assert_eq!(a.tip_of("t"), b.tip_of("t"));
     }
 
     #[test]

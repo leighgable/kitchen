@@ -1,19 +1,10 @@
 #### Llung (working title may change)
 
-A p2p chat app / agent harness using distributed hash tables, kademlia, and gossipsub protocols to connect peers without a server. Agents can participate in the group chats, and will eventually have access to WASM sandboxes to code their own tools, which the human chat participants can also use, of course. This is inspired by pi coder (the chats are stored as trees and will be able to branch) and the deepseek agent harness architecture.
-
-Things to test: are the libp2p protocols stable? Can participants share media / files over the network? Can the agents share WASM tools with each other over the network?
-
-Right now its a TUI, but eventually, I would like to have a SwiftUI for iOS. I have no idea if WASM tools would work on iOS. That might be a no-no.
+A p2p chat app / agent harness using distributed hash tables, kademlia, and gossipsub protocols to connect peers without a server. Agents can participate in the group chats, have access to WASM sandboxes to code their own tools, which the human chat participants can also use, of course. This is inspired by pi coder (the chats are stored as trees and will be able to branch) and the deepseek agent harness architecture.
 
 ### Local model backend
 
-Spawned agents default to a local llama.cpp server on port 9931, served
-by the pinned `sensenova-loop` fork (SenseNova U1.5 8B, vision-capable
-via `--mmproj`). Weights are not committed: `scripts/serve-sensenova.sh`
-locates them (`LLUNG_SENSENOVA_GGUF` / `LLUNG_SENSENOVA_MMPROJ`) and
-serves; the model id is auto-discovered from `/v1/models` at agent
-spawn (`LLUNG_LLAMA_MODEL` overrides the fallback).
+On linux, in the TUI you can invite agents into a chat with `/agent spawn <nickname> backend=<backend> thinking=<thinking-effort>` and then configure a secondary history compressor agent with `/compact <agent-nickname> backend=<compressor-agent-backend>`. Right now there are backends for anthropic, kimi-coding, qwen, llamacpp, lemonade, and ollama API. I would like to unify the model loading with the Mac app eventually, especially since I think they have hot swapping, which we dont, so maybe this will change.  
 
 Any OpenAI-compatible local server works in place of llama-server: set
 `LLUNG_LLAMA_URL` to its base URL including `/v1` (LM Studio:

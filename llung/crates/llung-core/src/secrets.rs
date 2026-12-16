@@ -53,11 +53,17 @@ impl std::fmt::Display for KeyError {
 
 impl std::error::Error for KeyError {}
 
-/// `kimi` → `LLUNG_KIMI_API_KEY`.
+/// `ollama` → `LLUNG_OLLAMA_API_KEY`.
 fn env_var_name(provider: &str) -> String {
     let upper: String = provider
         .chars()
-        .map(|c| if c == '-' { '_' } else { c.to_ascii_uppercase() })
+        .map(|c| {
+            if c == '-' {
+                '_'
+            } else {
+                c.to_ascii_uppercase()
+            }
+        })
         .collect();
     format!("LLUNG_{upper}_API_KEY")
 }
@@ -186,7 +192,10 @@ pub async fn store_api_key(provider: &str, key: &str) -> Result<(), String> {
     let service = SecretService::connect(secret_service::EncryptionType::Dh)
         .await
         .map_err(|e| e.to_string())?;
-    let collection = service.get_default_collection().await.map_err(|e| e.to_string())?;
+    let collection = service
+        .get_default_collection()
+        .await
+        .map_err(|e| e.to_string())?;
     collection
         .create_item(
             &format!("llung {provider} API key"),
@@ -213,7 +222,10 @@ pub async fn delete_api_key(provider: &str) -> Result<bool, String> {
     let service = SecretService::connect(secret_service::EncryptionType::Dh)
         .await
         .map_err(|e| e.to_string())?;
-    let collection = service.get_default_collection().await.map_err(|e| e.to_string())?;
+    let collection = service
+        .get_default_collection()
+        .await
+        .map_err(|e| e.to_string())?;
     let items = collection
         .search_items(attributes(provider))
         .await
@@ -245,7 +257,7 @@ mod tests {
 
     #[test]
     fn env_var_names_per_provider() {
-        assert_eq!(env_var_name("kimi"), "LLUNG_KIMI_API_KEY");
+        assert_eq!(env_var_name("ollama"), "LLUNG_OLLAMA_API_KEY");
         assert_eq!(env_var_name("open-router"), "LLUNG_OPEN_ROUTER_API_KEY");
     }
 
@@ -292,7 +304,9 @@ mod tests {
         assert!(has_api_key(provider).await);
         assert_eq!(load_api_key(provider).await.unwrap(), "sk-roundtrip");
         // Storing again replaces, never duplicates.
-        store_api_key(provider, "sk-replaced").await.expect("replace");
+        store_api_key(provider, "sk-replaced")
+            .await
+            .expect("replace");
         assert_eq!(load_api_key(provider).await.unwrap(), "sk-replaced");
         assert!(delete_api_key(provider).await.unwrap());
         assert!(!has_api_key(provider).await);

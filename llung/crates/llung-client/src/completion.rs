@@ -170,7 +170,10 @@ pub fn spawn_backends() -> Vec<BackendOption> {
 
 /// The `thinking=` values with their annotations.
 pub fn thinking_levels() -> Vec<(String, String)> {
-    THINKING.iter().map(|(name, note)| (name.to_string(), note.to_string())).collect()
+    THINKING
+        .iter()
+        .map(|(name, note)| (name.to_string(), note.to_string()))
+        .collect()
 }
 
 /// Byte span of the whitespace-delimited token under the cursor.
@@ -401,7 +404,7 @@ fn human_size(n: u64) -> String {
 const BACKENDS: &[(&str, &str)] = &[
     ("llamacpp", "local llama.cpp :9931 (SenseNova 9B)"),
     ("lemonade", "local Lemonade :13305 (LFM2.5)"),
-    ("kimi", "Moonshot cloud · needs API key"),
+    ("ollama", "Ollama cloud · needs API key"),
     ("kimi-coding", "Kimi for Coding · needs API key"),
     ("anthropic", "Anthropic cloud (Claude) · needs API key"),
     ("qwen", "Qwen cloud (MaaS) · needs API key"),
@@ -413,11 +416,9 @@ fn models_for(kind: BackendKind) -> &'static [(&'static str, &'static str)] {
     match kind {
         BackendKind::LlamaCpp => &[("sensenova-9b", "local llama.cpp :9931 (SenseNova U1.5 8B)")],
         BackendKind::Lemonade => &[("LFM2.5-8B-A1B", "local Lemonade :13305")],
-        BackendKind::Kimi => &[
-            ("kimi-k2-0905-preview", "K2, 256k ctx"),
-            ("kimi-k2-turbo-preview", "K2 fast variant"),
-            ("kimi-k2-thinking", "reasoning model"),
-            ("moonshot-v1-128k", "older generation, 128k"),
+        BackendKind::Ollama => &[
+            ("gemma4:31b", "cheapest inference"),
+            ("deepseek-v4.1-flash", "fast variant"),
         ],
         BackendKind::KimiCoding => &[("kimi-for-coding", "coding subscription")],
         BackendKind::Anthropic => &[
@@ -549,7 +550,16 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
                     .any(|t| t.starts_with(key))
             })
             .collect();
-            value_picker("spawn · options".into(), &keys, token, "", "", true, start, end)
+            value_picker(
+                "spawn · options".into(),
+                &keys,
+                token,
+                "",
+                "",
+                true,
+                start,
+                end,
+            )
         }
         Some(_) => None,
     }
@@ -576,9 +586,7 @@ fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Opti
     if elsewhere().any(|t| t == "rules") {
         return None;
     }
-    let has_keys = || {
-        elsewhere().any(|t| t.starts_with("backend=") || t.starts_with("model="))
-    };
+    let has_keys = || elsewhere().any(|t| t.starts_with("backend=") || t.starts_with("model="));
 
     match token.split_once('=') {
         Some(("backend", frag)) => value_picker(
@@ -635,11 +643,7 @@ fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Opti
                     label: name.clone(),
                     detail,
                     // Keys open their value list; `rules` is terminal.
-                    replace: if keep_open {
-                        name
-                    } else {
-                        format!("{name} ")
-                    },
+                    replace: if keep_open { name } else { format!("{name} ") },
                     keep_open,
                 })
                 .collect();
@@ -756,7 +760,7 @@ mod tests {
     fn model_list_follows_the_typed_backend() {
         let text = "/agent spawn scout backend=kimi model=";
         let c = for_input(text, text.len(), "").unwrap();
-        assert!(c.title.contains("Kimi"), "{c:?}");
+        assert!(c.title.contains("Ollama"), "{c:?}");
         assert!(labels(&c).contains(&"kimi-k2-0905-preview"));
 
         let text = "/agent spawn scout backend=claude model=";
@@ -876,7 +880,10 @@ mod tests {
         assert_eq!(c.items[0].replace, "./Cargo.toml");
         // Relative paths resolve to absolute ones for agents/tools.
         let abs = absolutize_cwd("./src/../Cargo.toml");
-        assert!(abs.starts_with('/') && abs.ends_with("/Cargo.toml"), "{abs}");
+        assert!(
+            abs.starts_with('/') && abs.ends_with("/Cargo.toml"),
+            "{abs}"
+        );
         // Dotted words that aren't paths stay unanchored.
         assert!(for_input("hey @.x", 7, "").is_none());
     }
@@ -946,11 +953,12 @@ mod tests {
         // Empty fragment: suggestion only, Enter submits.
         assert!(!c.enter_accepts);
         // Keys keep the picker open for their values; rules is terminal.
-        assert!(c
-            .items
-            .iter()
-            .filter(|i| i.label.ends_with('='))
-            .all(|i| i.keep_open));
+        assert!(
+            c.items
+                .iter()
+                .filter(|i| i.label.ends_with('='))
+                .all(|i| i.keep_open)
+        );
         let rules = c.items.iter().find(|i| i.label == "rules").unwrap();
         assert!(!rules.keep_open);
         assert_eq!(rules.replace, "rules ");
@@ -976,7 +984,7 @@ mod tests {
         // Model ids follow the backend already typed, agent name or not.
         let text = "/compact scout backend=kimi model=";
         let c = for_input(text, text.len(), "").unwrap();
-        assert!(c.title.contains("Kimi"), "{c:?}");
+        assert!(c.title.contains("Ollama"), "{c:?}");
         assert!(labels(&c).contains(&"kimi-k2-0905-preview"));
     }
 
@@ -1030,7 +1038,10 @@ mod tests {
         assert!(for_command("hello", 5).is_none());
         assert!(for_command("/zzzz", 5).is_none());
         // The bare slash lists everything.
-        assert_eq!(for_command("/", 1).expect("picker").items.len(), COMMANDS.len());
+        assert_eq!(
+            for_command("/", 1).expect("picker").items.len(),
+            COMMANDS.len()
+        );
     }
 
     #[test]
@@ -1048,7 +1059,10 @@ mod tests {
         assert!(backends.iter().all(|b| !b.models.is_empty()));
         let kimi = backends.iter().find(|b| b.name == "kimi").expect("kimi");
         assert_eq!(kimi.key_provider.as_deref(), Some("kimi"));
-        let local = backends.iter().find(|b| b.name == "llamacpp").expect("llamacpp");
+        let local = backends
+            .iter()
+            .find(|b| b.name == "llamacpp")
+            .expect("llamacpp");
         assert_eq!(local.key_provider, None);
         assert_eq!(thinking_levels().len(), 3);
     }
