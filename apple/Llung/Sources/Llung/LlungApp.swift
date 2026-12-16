@@ -51,7 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         model.onQuit = { NSApp.terminate(nil) }
-        model.start(relays: RelayPreference.load())
+        model.start(.desktop, relays: RelayPreference.load())
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

@@ -2,8 +2,8 @@ import LlungKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The settings window: model server, interpreters, agent places, API
-/// keys and relays.
+/// The settings: model server, interpreters, agent places and API keys
+/// where this build hosts agents, and the network everywhere.
 public struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @State private var settings = SettingsModel()
@@ -11,22 +11,26 @@ public struct SettingsView: View {
     public init() {}
 
     public var body: some View {
-        TabView {
-            if localAgentsSupported() {
+        if localAgentsSupported() {
+            TabView {
                 ModelServerSettings(settings: settings)
                     .tabItem { Label("Model Server", systemImage: "server.rack") }
                 InterpreterSettings(settings: settings)
                     .tabItem { Label("Interpreters", systemImage: "terminal") }
                 PlacesSettings(settings: settings)
                     .tabItem { Label("Places", systemImage: "folder") }
+                KeySettings(settings: settings)
+                    .tabItem { Label("API Keys", systemImage: "key") }
+                NetworkSettings()
+                    .tabItem { Label("Network", systemImage: "network") }
             }
-            KeySettings(settings: settings)
-                .tabItem { Label("API Keys", systemImage: "key") }
+            #if os(macOS)
+            .frame(width: 620, height: 460)
+            #endif
+            .onAppear { settings.reload() }
+        } else {
             NetworkSettings()
-                .tabItem { Label("Network", systemImage: "network") }
         }
-        .frame(width: 620, height: 460)
-        .onAppear { settings.reload() }
     }
 }
 
@@ -383,10 +387,11 @@ private struct KeySettings: View {
     }
 }
 
-/// Relay addresses, kept in the app's preferences and read at launch.
+/// Relay addresses, kept in the app's preferences.
 private struct NetworkSettings: View {
     @Environment(AppModel.self) private var model
     @AppStorage(RelayPreference.key) private var relays = ""
+    @State private var applying = false
 
     var body: some View {
         Form {
@@ -394,11 +399,29 @@ private struct NetworkSettings: View {
                 TextEditor(text: $relays)
                     .font(.chatMono)
                     .frame(height: 90)
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never)
+                    #endif
                     .accessibilityLabel("Relay addresses")
+                HStack {
+                    Spacer()
+                    if applying {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("Reconnect") {
+                        applying = true
+                        Task {
+                            await model.restart(relays: RelayPreference.parse(relays))
+                            applying = false
+                        }
+                    }
+                    .disabled(applying)
+                }
             } header: {
                 Text("Relays")
             } footer: {
-                Text("One multiaddr per line. Takes effect the next time the app starts. While this is empty, LLUNG_RELAY from the environment is used.")
+                Text(Self.footer)
             }
             if let snapshot = model.snapshot {
                 Section("This device") {
@@ -414,6 +437,14 @@ private struct NetworkSettings: View {
         }
         .formStyle(.grouped)
     }
+}
+
+extension NetworkSettings {
+    #if os(macOS)
+    static let footer = "One multiaddr per line. Reconnect restarts the connection with this list. While the list is empty, LLUNG_RELAY from the environment is used."
+    #else
+    static let footer = "One multiaddr per line. Reconnect restarts the connection with this list. Away from the local network, peers are reached through a relay."
+    #endif
 }
 
 /// The relay list in the app's preferences.

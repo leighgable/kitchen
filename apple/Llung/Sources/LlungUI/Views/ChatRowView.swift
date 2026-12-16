@@ -12,6 +12,9 @@ struct ChatRowView: View, Equatable {
         if case let .notice(text) = row.content {
             NoticeView(text: text)
                 .padding(.top, 6)
+        } else if case .otherBranch = row.content {
+            OtherBranchView()
+                .padding(.top, 6)
         } else {
             HStack(alignment: .top, spacing: 10) {
                 if showsHeader {
@@ -66,7 +69,7 @@ struct ChatRowView: View, Equatable {
             ToolRunView(run: run)
         case let .stream(text, thought):
             StreamView(text: text, thought: thought)
-        case .notice:
+        case .notice, .otherBranch:
             EmptyView()
         }
     }
@@ -85,6 +88,24 @@ struct NoticeView: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 42)
+    }
+}
+
+/// A message arrived on a branch that is not shown, with a button that
+/// shows the newest branch.
+struct OtherBranchView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Label("New message on another branch", systemImage: "arrow.triangle.branch")
+                .foregroundStyle(.secondary)
+            Button("Show Newest") { model.showNewestBranch() }
+                .buttonStyle(.borderless)
+        }
+        .font(.callout)
+        .padding(.leading, 42)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

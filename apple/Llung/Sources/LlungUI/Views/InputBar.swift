@@ -1,12 +1,19 @@
 import LlungKit
 import SwiftUI
 import UniformTypeIdentifiers
+#if os(iOS)
+import PhotosUI
+#endif
 
 /// The message input with its completion picker and the status row.
 struct InputBar: View {
     @Environment(AppModel.self) private var model
     @FocusState private var focused: Bool
     @State private var attaching = false
+    #if os(iOS)
+    @State private var choosingPhoto = false
+    @State private var photo: PhotosPickerItem?
+    #endif
 
     var body: some View {
         @Bindable var model = model
@@ -15,14 +22,7 @@ struct InputBar: View {
                 CompletionList(completion: completion)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                Button {
-                    attaching = true
-                } label: {
-                    Label("Attach Image", systemImage: "paperclip")
-                        .labelStyle(.iconOnly)
-                }
-                .buttonStyle(.borderless)
-                .help("Send an image")
+                attachButton
 
                 TextField("Message #\(model.currentTopic)", text: $model.draft, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -56,12 +56,57 @@ struct InputBar: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .onChange(of: model.draft) { model.refreshCompletion() }
+        #if os(macOS)
         .onAppear { focused = true }
+        #else
+        .photosPicker(isPresented: $choosingPhoto, selection: $photo, matching: .images)
+        .onChange(of: photo) {
+            guard let item = photo else { return }
+            photo = nil
+            Task {
+                if let path = await savePickedPhoto(item) {
+                    model.attach(path: path)
+                } else {
+                    model.showNotice("✗ the photo could not be loaded")
+                }
+            }
+        }
+        #endif
         .fileImporter(isPresented: $attaching, allowedContentTypes: [.image]) { result in
             if case let .success(url) = result {
                 model.attach(path: pickedPath(url))
             }
         }
+    }
+
+    @ViewBuilder
+    private var attachButton: some View {
+        #if os(iOS)
+        Menu {
+            Button {
+                choosingPhoto = true
+            } label: {
+                Label("Photo Library", systemImage: "photo.on.rectangle")
+            }
+            Button {
+                attaching = true
+            } label: {
+                Label("Files", systemImage: "folder")
+            }
+        } label: {
+            Label("Attach Image", systemImage: "paperclip")
+                .labelStyle(.iconOnly)
+        }
+        #else
+        Button {
+            attaching = true
+        } label: {
+            Label("Attach Image", systemImage: "paperclip")
+                .labelStyle(.iconOnly)
+        }
+        .buttonStyle(.borderless)
+        .help("Send an image")
+        #endif
     }
 
     /// Return accepts the picker's selection when the picker says so,

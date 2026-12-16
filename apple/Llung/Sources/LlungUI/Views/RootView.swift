@@ -29,7 +29,9 @@ public struct RootView: View {
                 }
             }
         }
+        #if os(macOS)
         .frame(minWidth: 780, minHeight: 480)
+        #endif
     }
 }
 
@@ -42,14 +44,44 @@ private struct KeyRequest: Identifiable {
 struct MainView: View {
     @Environment(AppModel.self) private var model
     @State private var spawning = false
+    @State private var showingSettings = false
+    /// The column a narrow window (an iPhone) shows: the chat first.
+    @State private var compactColumn = NavigationSplitViewColumn.detail
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
 
     var body: some View {
-        NavigationSplitView {
-            SidebarView(spawning: $spawning)
+        NavigationSplitView(preferredCompactColumn: $compactColumn) {
+            SidebarView(spawning: $spawning) { compactColumn = .detail }
                 .navigationSplitViewColumnWidth(min: 190, ideal: 230, max: 340)
+                #if os(iOS)
+                .navigationTitle("llung")
+                .toolbar { settingsButton }
+                #endif
         } detail: {
             ChatScreen(spawning: $spawning)
+                #if os(iOS)
+                .toolbar {
+                    // A wide window shows the sidebar's button.
+                    if sizeClass == .compact { settingsButton }
+                }
+                #endif
         }
+        #if os(iOS)
+        .sheet(isPresented: $showingSettings) {
+            NavigationStack {
+                SettingsView()
+                    .navigationTitle("Settings")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showingSettings = false }
+                        }
+                    }
+            }
+        }
+        #endif
         .sheet(item: promptBinding) { prompt in
             PermissionSheet(prompt: prompt)
         }
@@ -66,6 +98,18 @@ struct MainView: View {
     private var promptBinding: Binding<PromptRequest?> {
         Binding(get: { model.activePrompt }, set: { _ in })
     }
+
+    #if os(iOS)
+    private var settingsButton: some ToolbarContent {
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                showingSettings = true
+            } label: {
+                Label("Settings", systemImage: "gearshape")
+            }
+        }
+    }
+    #endif
 
     private var keyBinding: Binding<KeyRequest?> {
         Binding(

@@ -13,6 +13,11 @@ pub enum NetworkCommand {
     Dial {
         multiaddr: Multiaddr,
     },
+    /// Reconnect now (an app returning from the background): dial the
+    /// configured relays that are not connected, retry every peer that
+    /// is being reconnected without waiting for its backoff, and sync
+    /// history again with every connected peer.
+    Reconnect,
     /// Current listen addresses, for handing to a sibling node.
     GetListenAddrs {
         responder: oneshot::Sender<Vec<Multiaddr>>,

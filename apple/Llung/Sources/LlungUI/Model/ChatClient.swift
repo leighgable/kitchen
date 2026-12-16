@@ -14,6 +14,7 @@ public protocol ChatClient: AnyObject, Sendable {
     func deleteKey(_ provider: String) throws
     func snapshot() throws -> ClientSnapshot
     func requestHistory(limit: UInt32) throws
+    func reconnect() throws
     func image(cid: String) throws -> Data?
     func keyStatus() throws -> [KeyStatusDto]
     func modelServerStatus() throws -> ModelServerStatusDto?

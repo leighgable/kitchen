@@ -31,6 +31,7 @@ final class FakeClient: ChatClient, @unchecked Sendable {
     func storeKey(_ provider: String, key: String) throws { record("storeKey \(provider)") }
     func deleteKey(_ provider: String) throws { record("deleteKey \(provider)") }
     func requestHistory(limit: UInt32) throws { record("history \(limit)") }
+    func reconnect() throws { record("reconnect") }
     func image(cid: String) throws -> Data? { nil }
     func keyStatus() throws -> [KeyStatusDto] { [] }
     func modelServerStatus() throws -> ModelServerStatusDto? { nil }
@@ -110,6 +111,7 @@ final class AppModelTests: XCTestCase {
         model.apply(.message(message: message("m6", .toolCall(toolName: "bash", arguments: ""), sender: "bob", topic: "other"), view: .offTopic))
 
         XCTAssertEqual(model.timeline.rows.map(\.id), ["m1", "local-1"])
+        XCTAssertEqual(model.timeline.rows[1].content, .otherBranch)
         XCTAssertEqual(model.unread, ["other": 2])
 
         // Showing the topic clears its count.
@@ -218,5 +220,39 @@ final class AppModelTests: XCTestCase {
         try await settle(model)
         XCTAssertEqual(model.currentTopic, "other")
         XCTAssertEqual(client.calls, ["history 200", "history 200"])
+    }
+}
+
+@MainActor
+final class AppModelLifecycleTests: XCTestCase {
+    func testResumeReconnectsOnlyOnceReady() {
+        let model = AppModel()
+        let client = FakeClient()
+        let (events, _) = AsyncStream<FfiEvent>.makeStream()
+        model.attach(client, events: events)
+        model.resume()
+        XCTAssertEqual(client.calls, [], "nothing to reconnect before ready")
+        model.apply(.ready(name: "ada", peerId: "id-ada", topic: "lab"))
+        model.resume()
+        XCTAssertEqual(client.calls, ["history 200", "reconnect"])
+    }
+
+    func testAMovedViewReloadsHistoryAndNewestBranchSendsTip() {
+        let model = AppModel()
+        let client = FakeClient()
+        let (events, _) = AsyncStream<FfiEvent>.makeStream()
+        model.attach(client, events: events)
+        model.apply(.ready(name: "ada", peerId: "id-ada", topic: "lab"))
+        model.loadEarlier()
+        model.apply(.viewMoved(topic: "other"))
+        model.apply(.viewMoved(topic: "lab"))
+        model.showNewestBranch()
+        XCTAssertEqual(client.calls, ["history 200", "history 400", "history 200", "submit /branch tip"])
+    }
+
+    func testShowNoticeAddsALocalRow() {
+        let model = AppModel()
+        model.showNotice("✗ the photo could not be loaded")
+        XCTAssertEqual(model.timeline.rows.map(\.content), [.notice("✗ the photo could not be loaded")])
     }
 }

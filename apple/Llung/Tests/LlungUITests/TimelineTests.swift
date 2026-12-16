@@ -158,6 +158,18 @@ final class TimelineTests: XCTestCase {
         XCTAssertEqual(timeline.rows[0].content, .tool(ToolRun(name: "repl", arguments: "{}", output: "4")))
     }
 
+    func testOtherBranchHintsDoNotPileUp() {
+        var timeline = Timeline(topic: "lab")
+        timeline.otherBranch()
+        timeline.otherBranch()
+        XCTAssertEqual(timeline.rows.map(\.content), [.otherBranch])
+        XCTAssertFalse(timeline.rows[0].hasSender)
+        timeline.append(message("m1"))
+        timeline.otherBranch()
+        XCTAssertEqual(timeline.rows.map(\.content).last, .otherBranch)
+        XCTAssertEqual(timeline.rows.count, 3)
+    }
+
     func testRenameAndReset() {
         var timeline = Timeline(topic: "lab")
         timeline.append(message("m1", sender: "ada"))

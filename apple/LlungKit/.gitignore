@@ -3,3 +3,4 @@ LlungKitFFI.xcframework/
 Sources/LlungKit/llung_ffi.swift
 .build/
 *.xcodeproj
+.swiftpm/

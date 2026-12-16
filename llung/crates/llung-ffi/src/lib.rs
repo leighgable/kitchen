@@ -587,6 +587,8 @@ pub enum FfiEvent {
         sender: String,
         delta: String,
     },
+    /// `/branch` moved the view of `topic`: ask for its history again.
+    ViewMoved { topic: String },
     /// The answer to `request_history`: the newest messages of the
     /// current topic's branch view, oldest first, and how many older
     /// ones the view holds.
@@ -708,6 +710,7 @@ enum Command {
     DeleteKey { provider: String },
     Snapshot { reply: Reply<ClientSnapshot> },
     History { limit: u32 },
+    Reconnect,
     Image { cid: String, reply: Reply<Option<Vec<u8>>> },
     KeyStatus { reply: Reply<Vec<KeyStatusDto>> },
     ModelServer { reply: Reply<Option<ModelServerStatusDto>> },
@@ -839,9 +842,17 @@ impl Actor {
             FrontendAction::KeyEntry { provider } => {
                 self.emit(FfiEvent::KeyEntryRequested { provider })
             }
-            FrontendAction::ToggleSidebar { .. }
-            | FrontendAction::Theme { .. }
-            | FrontendAction::Branch { .. } => self.emit(FfiEvent::Notice {
+            FrontendAction::Branch { args } => {
+                match self.core.branch_command(&args, &self.db) {
+                    llung_client::branch::BranchOutcome::Note(text) => {
+                        self.emit(FfiEvent::Notice { text })
+                    }
+                    llung_client::branch::BranchOutcome::Moved => self.emit(FfiEvent::ViewMoved {
+                        topic: self.core.current_topic.clone(),
+                    }),
+                }
+            }
+            FrontendAction::ToggleSidebar { .. } | FrontendAction::Theme { .. } => self.emit(FfiEvent::Notice {
                 text: "that command belongs to the terminal UI; it has no effect here".into(),
             }),
         }
@@ -1015,6 +1026,7 @@ impl Actor {
                                 earlier: earlier as u32,
                             });
                         }
+                        Command::Reconnect => self.core.reconnect(),
                         Command::Image { cid, reply } => {
                             let _ = reply.send(Ok(self.db.get_avatar_cache(&cid).ok().flatten()));
                         }
@@ -1153,29 +1165,51 @@ fn build_actor(
 /// core spawns (agent loops, image fetches) still land on the worker
 /// threads.
 ///
-/// One `Client` per process is the intended shape (plan B3: "one tokio
-/// runtime per process, owned by the FFI object"); a second client
-/// would get its own runtime and is logged as a mistake.
+/// One live `Client` per process is the intended shape: a client
+/// created while another is alive gets its own runtime and logs a
+/// warning. A client created after the previous one was dropped does
+/// not.
 fn runtime() -> Result<Runtime, FfiError> {
-    static CLIENTS: AtomicUsize = AtomicUsize::new(0);
-    let n = CLIENTS.fetch_add(1, Ordering::Relaxed);
-    if n > 0 {
-        tracing::warn!("creating a second llung-ffi Client (and runtime) in this process");
+    let alive = LIVE_CLIENTS.fetch_add(1, Ordering::Relaxed);
+    if alive > 0 {
+        tracing::warn!("creating a second live llung-ffi Client (and runtime) in this process");
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_name("llung-ffi")
         .build()
-        .map_err(|e| FfiError::Startup {
-            message: format!("could not start the tokio runtime: {e}"),
+        .map_err(|e| {
+            LIVE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+            FfiError::Startup {
+                message: format!("could not start the tokio runtime: {e}"),
+            }
         })
+}
+
+/// Runtimes made by `runtime` and not yet dropped.
+static LIVE_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Owns a client's runtime; counts it out of `LIVE_CLIENTS` on drop.
+struct ClientRuntime(Runtime);
+
+impl std::ops::Deref for ClientRuntime {
+    type Target = Runtime;
+    fn deref(&self) -> &Runtime {
+        &self.0
+    }
+}
+
+impl Drop for ClientRuntime {
+    fn drop(&mut self) {
+        LIVE_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(uniffi::Object)]
 pub struct Client {
     /// Keeps the runtime alive for as long as the app holds the client.
     #[allow(dead_code)]
-    rt: Arc<Runtime>,
+    rt: Arc<ClientRuntime>,
     cmd_tx: mpsc::Sender<Command>,
     /// Receives one unit when the actor thread has finished.
     stopped: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -1207,7 +1241,7 @@ impl Client {
         config: ClientConfig,
         listener: Arc<dyn EventListener>,
     ) -> Result<Arc<Self>, FfiError> {
-        let rt = Arc::new(runtime()?);
+        let rt = Arc::new(ClientRuntime(runtime()?));
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
         // Startup errors (bad db path, unreadable account) are reported
         // synchronously, even though the database is opened on the
@@ -1322,6 +1356,13 @@ impl Client {
     /// the live events around it.
     pub fn request_history(&self, limit: u32) -> Result<(), FfiError> {
         self.send(Command::History { limit })
+    }
+
+    /// Reconnect now, after the app was suspended: dial the relays,
+    /// retry dropped peers and sync history again. Merged messages
+    /// arrive as `HistoryMerged`.
+    pub fn reconnect(&self) -> Result<(), FfiError> {
+        self.send(Command::Reconnect)
     }
 
     /// The bytes of a cached image (an avatar or an attachment), or
@@ -1542,6 +1583,7 @@ mod tests {
             FfiEvent::PermissionSettled { .. } => "permission_settled",
             FfiEvent::Stream { .. } => "stream",
             FfiEvent::History { .. } => "history",
+            FfiEvent::ViewMoved { .. } => "view_moved",
             FfiEvent::KeyEntryRequested { .. } => "key_entry_requested",
             FfiEvent::QuitRequested => "quit_requested",
             FfiEvent::Fatal { .. } => "fatal",

@@ -29,6 +29,16 @@ public struct RemotePrompt: Equatable {
     public var hostMachine: String
 }
 
+/// Which account database the app opens.
+public enum AccountLocation: Sendable {
+    /// The account the terminal clients use (`ClientConfig.desktopAccount`).
+    case desktop
+    /// An account inside the app's own container (`ClientConfig.standard`).
+    case appContainer
+    /// The account database at this path, starting in `topic`.
+    case file(path: String, topic: String?)
+}
+
 /// The app state: reduces core events into what the views draw and
 /// forwards the operator's actions to the core.
 @MainActor
@@ -66,6 +76,7 @@ public final class AppModel {
     @ObservationIgnored public var onQuit: () -> Void = {}
 
     @ObservationIgnored private var client: ChatClient?
+    @ObservationIgnored private var location: AccountLocation?
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
@@ -88,14 +99,24 @@ public final class AppModel {
 
     // MARK: Lifecycle
 
-    /// Open the desktop account and start following its events. Does
-    /// nothing once a client is attached.
-    public func start(relays: [String] = []) {
+    /// Open the account at `location` and start following its events.
+    /// Does nothing once a client is attached.
+    public func start(_ location: AccountLocation, relays: [String] = []) {
         guard client == nil, phase == .starting else { return }
+        self.location = location
         Task {
             let result = await Task.detached { () -> Result<LlungClient, Error> in
                 Result {
-                    try LlungClient(config: ClientConfig.desktopAccount(relays: relays))
+                    let config: ClientConfig
+                    switch location {
+                    case .desktop:
+                        config = try .desktopAccount(relays: relays)
+                    case .appContainer:
+                        config = try .standard(relays: relays, restoreAgents: false)
+                    case let .file(path, topic):
+                        config = ClientConfig(dbPath: path, topic: topic, relays: relays, restoreAgents: false)
+                    }
+                    return try LlungClient(config: config)
                 }
             }.value
             switch result {
@@ -132,6 +153,31 @@ public final class AppModel {
         client = nil
     }
 
+    /// Stop the core and open the same account again with `relays`.
+    /// The views start over from the new client's events.
+    public func restart(relays: [String]) async {
+        guard let location, let old = client else { return }
+        eventTask?.cancel()
+        pollTask?.cancel()
+        client = nil
+        _ = await Task.detached { old.shutdownAndWait(seconds: 5) }.value
+        phase = .starting
+        snapshot = nil
+        timeline = Timeline()
+        unread = [:]
+        localPrompt = nil
+        remotePrompts = []
+        keyEntryProvider = nil
+        start(location, relays: relays)
+    }
+
+    /// The app is back in the foreground after being suspended:
+    /// reconnect and catch up on missed messages.
+    public func resume() {
+        guard phase == .ready else { return }
+        perform { try $0.reconnect() }
+    }
+
     // MARK: Events
 
     /// Fold one core event into the state.
@@ -149,7 +195,7 @@ public final class AppModel {
             case .render:
                 timeline.append(message)
             case .otherBranch:
-                timeline.notice("new message on another branch")
+                timeline.otherBranch()
             case .offTopic:
                 if Self.countsAsUnread(message), !isSelf(message.senderId) {
                     unread[message.topic, default: 0] += 1
@@ -172,6 +218,11 @@ public final class AppModel {
         case let .stream(state, topic, messageId, senderId, sender, delta):
             if topic == timeline.topic {
                 timeline.stream(state, messageId: messageId, senderId: senderId, sender: sender, delta: delta)
+            }
+        case let .viewMoved(topic):
+            if topic == timeline.topic {
+                historyLimit = Self.historyPage
+                requestHistory()
             }
         case let .history(topic, messages, earlier):
             unread[topic] = nil
@@ -280,6 +331,11 @@ public final class AppModel {
         submit("/join #\(name)")
     }
 
+    /// Show the newest branch of the current topic.
+    public func showNewestBranch() {
+        submit("/branch tip")
+    }
+
     /// Load one more page of older messages.
     public func loadEarlier() {
         historyLimit += Self.historyPage
@@ -326,6 +382,11 @@ public final class AppModel {
 
     public func deleteKey(_ provider: String) {
         perform { try $0.deleteKey(provider) }
+    }
+
+    /// Add a system line to the chat panel.
+    public func showNotice(_ text: String) {
+        timeline.notice(text)
     }
 
     /// Send the file at `path` to the current topic.

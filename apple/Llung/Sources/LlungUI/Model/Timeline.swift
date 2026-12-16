@@ -30,6 +30,8 @@ public struct ChatRow: Identifiable, Equatable {
         case tool(ToolRun)
         /// Live agent output: the reply so far and the reasoning so far.
         case stream(text: String, thought: String)
+        /// A message arrived on a branch of this topic that is not shown.
+        case otherBranch
     }
 
     public let id: String
@@ -57,8 +59,10 @@ public struct ChatRow: Identifiable, Equatable {
 
     /// Whether the row shows a sender (avatar, name, time).
     public var hasSender: Bool {
-        if case .notice = content { return false }
-        return true
+        switch content {
+        case .notice, .otherBranch: return false
+        default: return true
+        }
     }
 }
 
@@ -190,6 +194,14 @@ public struct Timeline: Equatable {
     public mutating func notice(_ text: String) {
         localCounter += 1
         addLocal(ChatRow(id: "local-\(localCounter)", content: .notice(text)))
+    }
+
+    /// Note that a message arrived on another branch, unless the last
+    /// row already says so.
+    public mutating func otherBranch() {
+        if rows.last?.content == .otherBranch { return }
+        localCounter += 1
+        addLocal(ChatRow(id: "local-\(localCounter)", content: .otherBranch))
     }
 
     /// Add a direct message at the end. It is shown, not stored.

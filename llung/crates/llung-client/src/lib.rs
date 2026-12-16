@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tokio::sync::mpsc;
 
 pub mod agents;
+pub mod branch;
 pub mod commandimpls;
 pub mod completion;
 pub mod input;
@@ -674,6 +675,16 @@ impl ClientCore {
                 .try_send(llung_core::network::command::NetworkCommand::Dial {
                     multiaddr: parsed,
                 });
+        }
+    }
+
+    /// Reconnect now: after the app was suspended, connections may be
+    /// gone and messages missed. Dials the relays, retries dropped
+    /// peers and syncs history again; merged messages arrive as
+    /// `HistoryMerged`. A no-op before the network starts.
+    pub fn reconnect(&self) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.try_send(llung_core::network::command::NetworkCommand::Reconnect);
         }
     }
 

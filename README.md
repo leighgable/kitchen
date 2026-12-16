@@ -65,6 +65,14 @@ The model server, interpreters, agent places, API keys and relays are
 under Settings (⌘,). Run the app or the tui, not both at once: they
 share one account database.
 
+### The iPhone and iPad app
+
+`apple/LlungApp/LlungApp.xcodeproj` builds the same views for iOS and
+iPadOS (build `scripts/build-xcframework.sh` first). Agents run on a
+desktop peer; the phone chats, and approves prompts forwarded from a host
+this account owns. Away from the local network it needs a relay: add one
+under Settings.
+
 ### Agent places: workspace, runs, data
 
 Agents work with three kinds of directory, each with its own rules:

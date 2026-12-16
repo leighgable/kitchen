@@ -115,7 +115,7 @@ of, or send input to, a running window. Unchecked by hand:
 
 ## Not done
 
-- `/branch` and `/theme` answer "that command belongs to the terminal UI".
+- `/theme` answers "that command belongs to the terminal UI".
 - No log file: the bridge installs no tracing subscriber.
 - No app icon, no notarization, no hardened runtime (M4). Hardened runtime
   will need the JIT entitlement for wasmtime.
