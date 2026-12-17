@@ -1,0 +1,56 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch: 
+  push:
+    branches: [ main ] 
+
+jobs:
+  build-ios:
+    runs-on: macos-15 # Apple Silicon runner
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Cache Nix store
+        uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - name: Build LlungKit XCFramework & Swift bindings
+        env:
+          # Only build the physical iPhone target (script auto-adds host aarch64-apple-darwin for bindgen)
+          LLUNG_APPLE_TARGETS: "aarch64-apple-ios"
+        run: |
+          nix develop --command bash -c '
+            set -e
+            chmod +x scripts/build-xcframework.sh
+            ./scripts/build-xcframework.sh "$PWD/llung/apple/LlungKit"
+          '
+
+      - name: Archive unsigned LlungApp
+        run: |
+          set -e
+          xcodebuild archive \
+            -project llung/apple/LlungApp/LlungApp.xcodeproj \
+            -scheme LlungApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/LlungApp.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package .app into an unsigned .ipa
+        run: |
+          mkdir -p build/Payload
+          cp -r build/LlungApp.xcarchive/Products/Applications/*.app build/Payload/
+          cd build && zip -r LlungApp-unsigned.ipa Payload
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: llung-ios-unsigned
+          path: build/LlungApp-unsigned.ipa
