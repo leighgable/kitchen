@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-15 # Apple Silicon runner
+    runs-on: macos-latest # Apple Silicon runner
 
     steps:
       - name: Checkout repository
