@@ -1,13 +1,13 @@
 name: Build Unsigned iOS IPA
 
 on:
-  workflow_dispatch: 
+  workflow_dispatch:
   push:
-    branches: [ main ] 
+    branches: [ main ]
 
 jobs:
   build-ios:
-    runs-on: macos-latest # Apple Silicon runner
+    runs-on: macos-15
 
     steps:
       - name: Checkout repository
@@ -16,16 +16,19 @@ jobs:
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
 
-      - name: Cache Nix store
-        uses: DeterminateSystems/magic-nix-cache-action@main
-
       - name: Build LlungKit XCFramework & Swift bindings
         env:
-          # Only build the physical iPhone target (script auto-adds host aarch64-apple-darwin for bindgen)
           LLUNG_APPLE_TARGETS: "aarch64-apple-ios"
         run: |
+          # Capture the real system Xcode path before Nix overrides DEVELOPER_DIR
+          SYS_XCODE_DIR=$(xcode-select -p)
+
           nix develop --command bash -c '
             set -e
+            # Point xcrun/xcodebuild back to system Xcode so it finds the iphoneos SDK
+            export DEVELOPER_DIR="'"$SYS_XCODE_DIR"'"
+            unset SDKROOT
+
             chmod +x scripts/build-xcframework.sh
             ./scripts/build-xcframework.sh "$PWD/llung/apple/LlungKit"
           '
