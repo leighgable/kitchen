@@ -23,6 +23,16 @@ pub fn qwen_default_model() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| QWEN_DEFAULT_MODEL.into())
 }
+/// Default Deepseek model id when a spawn line names none. Override with
+/// `LLUNG_DEEPSEEK_MODEL` (e.g. `deepseek-reasoner`).
+pub const DEEPSEEK_DEFAULT_MODEL: &str = "deepseek-chat";
+/// The default Deepseek model id (`LLUNG_DEEPSEEK_MODEL` overrides).
+pub fn deepseek_default_model() -> String {
+    std::env::var("LLUNG_DEEPSEEK_MODEL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEEPSEEK_DEFAULT_MODEL.into())
+}
 /// Default ceiling (BYTES) for the history view fed to the agent's
 /// model (OptChat VIEW).
 pub const DEFAULT_CONTEXT_BUDGET: usize = 32_000;

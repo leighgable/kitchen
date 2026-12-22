@@ -420,6 +420,7 @@ const BACKENDS: &[(&str, &str)] = &[
     ("kimi-coding", "Kimi for Coding · needs API key"),
     ("anthropic", "Anthropic cloud (Claude) · needs API key"),
     ("qwen", "Qwen cloud (MaaS) · needs API key"),
+    ("deepseek", "Deepseek cloud · needs API key"),
 ];
 
 /// Static model catalog per backend. Local servers host exactly one
@@ -445,6 +446,10 @@ fn models_for(kind: BackendKind) -> &'static [(&'static str, &'static str)] {
             ("qwen3-coder-plus", "coding"),
             ("qwen-plus", "balanced"),
             ("qwen-turbo", "fast and cheap"),
+        ],
+        BackendKind::Deepseek => &[
+            ("deepseek-chat", "default · V3.2 chat"),
+            ("deepseek-reasoner", "R1 reasoning model"),
         ],
     }
 }
