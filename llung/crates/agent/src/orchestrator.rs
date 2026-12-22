@@ -1987,8 +1987,9 @@ pub fn assemble_turn_prompt(
     trigger_attachment: Option<&llung_core::network::message::Attachment>,
 ) -> Vec<ChatMessage> {
     // The triggering message carries the tool protocol AND the
-    // optional image: a multimodal backend (SenseNova + mmproj) sees
-    // the attachment here; a text-only one just reads the caption.
+    // optional image: a multimodal backend (local vision model +
+    // mmproj, Claude) sees the attachment here; a text-only one just
+    // reads the caption.
     // A pending places change leads the message: it is the most
     // important (and most recent) fact about the agent's environment.
     let notice = if pending_place_changes.is_empty() {

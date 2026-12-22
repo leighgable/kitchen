@@ -592,7 +592,7 @@ fn speaker_label(msg: &ChatMessage) -> String {
 /// call shown in some concrete call syntax teaches that syntax, and an
 /// agent reply that was published as text because its tool markup
 /// didn't parse would teach the model to repeat the broken markup —
-/// observed live (sensenova copied its own malformed `<tool name=…>`
+/// observed live (a local model copied its own malformed `<tool name=…>`
 /// three turns in a row). Such replies are replaced by a placeholder.
 pub fn render_message(msg: &ChatMessage) -> String {
     let who = speaker_label(msg);
@@ -649,8 +649,8 @@ pub trait Summarizer: Send + Sync {
 }
 
 /// Model-backed Summarizer: asks the agent's chat backend (e.g.
-/// SenseNova on llama-server) to compress history with a dedicated
-/// system prompt.
+/// the local model on llama-server) to compress history with a
+/// dedicated system prompt.
 /// Suspicious output (empty, rambling, prompt-echo) and backend errors
 /// fall back to rule-based truncation via `head`.
 pub struct ModelSummarizer {

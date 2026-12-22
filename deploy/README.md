@@ -22,9 +22,9 @@ Write an entry with `/agent spawn <name> … --save` from any frontend,
 or copy `deploy/agents.toml.example` to `~/.config/llung/agents.toml`.
 
 Local model servers (llama-server) are **sibling** services, not
-children of the host: run `scripts/serve-sensenova.sh` (Linux/ROCm) or
-your Metal llama-server (macOS, plan A7) under its own unit so either
-side restarts independently.
+children of the host: run any OpenAI-compatible llama-server on port
+9931 (Linux/ROCm GPU build or your Metal llama-server, macOS, plan A7)
+under its own unit so either side restarts independently.
 
 ## 2. Linux: systemd user service (NixOS / home-manager)
 

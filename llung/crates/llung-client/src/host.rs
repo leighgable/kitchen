@@ -160,7 +160,7 @@ mod tests {
         cfg.upsert(AgentEntry {
             name: "scout".into(),
             backend: Some("llamacpp".into()),
-            model: Some("sensenova-9b".into()),
+            model: Some("llama-local".into()),
             thinking: None,
             topics: vec!["lab".into(), "introductions".into()],
             authorized: vec!["12D3KooWOwner".into()],

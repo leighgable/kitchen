@@ -46,10 +46,10 @@ pub(crate) fn llama_base_url_from(override_url: Option<String>) -> String {
 
 /// Fallback model id for SmolVLM — the default history-compressor
 /// model for the llamacpp backend, served by the SAME llama-server as
-/// the agent (router mode, `scripts/serve-sensenova.sh`) and selected
-/// by the request's `model` field. Matches the `[smolvlm]` preset
-/// name; `discover_smolvlm()` replaces it with the live id (e.g. an
-/// HF-cache name). Override with `LLUNG_SMOLVLM_MODEL`.
+/// the agent (router mode) and selected by the request's `model`
+/// field. Matches the `[smolvlm]` preset name; `discover_smolvlm()`
+/// replaces it with the live id (e.g. an HF-cache name). Override with
+/// `LLUNG_SMOLVLM_MODEL`.
 pub const SMOLVLM_FALLBACK_MODEL: &str = "smolvlm";
 
 /// Qwen OpenAI-compatible MaaS endpoint (token plan). Override with
@@ -386,8 +386,8 @@ impl OpenAiCompatible {
         crate::settings::model().unwrap_or_else(|| LLAMA_FALLBACK_MODEL.into())
     }
 
-    /// llama.cpp llama-server on the sensenova-loop fork (the default
-    /// local backend): SenseNova U1.5 8B, vision-capable via --mmproj.
+    /// llama.cpp llama-server (the default local backend): any model
+    /// GGUF the operator serves, vision-capable via --mmproj.
     pub fn llamacpp(port: u16) -> Self {
         Self::llama_server(port)
     }
@@ -417,9 +417,9 @@ impl OpenAiCompatible {
     /// stays, and `probe()` reports the outage right below.
     ///
     /// Router mode lists several models (presets plus the HF cache):
-    /// the stored id wins when it is listed verbatim (the preset name,
-    /// e.g. `sensenova-9b`); otherwise the first non-SmolVLM id —
-    /// SmolVLM is the history compressor, not the agent.
+    /// the stored id wins when it is listed verbatim (the preset
+    /// name); otherwise the first non-SmolVLM id — SmolVLM is the
+    /// history compressor, not the agent.
     pub async fn discover_model(&mut self) -> bool {
         let ids = models_at(&self.base_url).await;
         let pick = ids
@@ -760,6 +760,17 @@ impl OpenAiCompatible {
 }
 
 impl Backend for OpenAiCompatible {
+    fn preferred_tool_protocol(&self) -> Option<crate::tools::ToolProtocol> {
+        // Deepseek models are trained on DSML tool markup: taught the
+        // TOOL line instead, they blend the two into an unparsable
+        // hybrid (seen live from deepseek-chat).
+        if self.model.starts_with("deepseek") || self.base_url.contains("deepseek") {
+            Some(crate::tools::ToolProtocol::DeepseekDsml)
+        } else {
+            None
+        }
+    }
+
     fn try_duplicate(&self) -> Option<Box<dyn Backend>> {
         // Cheap to clone: two strings plus a shared connection pool.
         Some(Box::new(self.clone()))
@@ -1109,13 +1120,13 @@ mod tests {
         let ids = [
             "ggml-org/SmolVLM2-2.2B-Instruct-GGUF:Q4_K_M",
             "LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M",
-            "sensenova-9b",
+            "llama-local",
         ];
         let base = models_stub_many(&ids, 3).await;
 
-        let mut agent = OpenAiCompatible::new(base.clone(), "sensenova-9b");
+        let mut agent = OpenAiCompatible::new(base.clone(), "llama-local");
         assert!(agent.discover_model().await);
-        assert_eq!(agent.model, "sensenova-9b", "listed preset id wins");
+        assert_eq!(agent.model, "llama-local", "listed preset id wins");
 
         let mut agent = OpenAiCompatible::new(base.clone(), "not-listed");
         assert!(agent.discover_model().await);
@@ -1128,10 +1139,10 @@ mod tests {
 
     #[tokio::test]
     async fn first_model_at_reads_the_live_model_list() {
-        let base = models_stub("/models/SenseNova-U1.5-8B-MoT-Q4_K_M.gguf").await;
+        let base = models_stub("/models/local-8b-Q4_K_M.gguf").await;
         assert_eq!(
             first_model_at(&base).await.as_deref(),
-            Some("/models/SenseNova-U1.5-8B-MoT-Q4_K_M.gguf")
+            Some("/models/local-8b-Q4_K_M.gguf")
         );
         // Unreachable server: None, never a panic.
         assert!(first_model_at("http://127.0.0.1:1/v1").await.is_none());
@@ -1146,13 +1157,13 @@ mod tests {
 
         // Server down at spawn: keep the stored id, report failure —
         // probe() carries the warning to the UI from here.
-        let mut backend = OpenAiCompatible::new("http://127.0.0.1:1/v1", "sensenova-9b");
+        let mut backend = OpenAiCompatible::new("http://127.0.0.1:1/v1", "llama-local");
         assert!(!backend.discover_model().await);
-        assert_eq!(backend.model, "sensenova-9b");
+        assert_eq!(backend.model, "llama-local");
     }
 
     #[test]
-    fn llama_fallback_model_is_sensenova_with_env_override() {
+    fn llama_fallback_model_default_and_env_override() {
         // Default: the display fallback. (Reads the env var, which no
         // other test in this binary sets.)
         if std::env::var("LLUNG_LLAMA_MODEL").is_ok() {
@@ -1162,7 +1173,7 @@ mod tests {
                 OpenAiCompatible::llama_fallback_model(),
                 LLAMA_FALLBACK_MODEL
             );
-            assert_eq!(LLAMA_FALLBACK_MODEL, "sensenova-9b");
+            assert_eq!(LLAMA_FALLBACK_MODEL, "llama-local");
         }
         // SAFETY: scoped env override, removed immediately; no other
         // test reads LLUNG_LLAMA_MODEL concurrently in a way that
@@ -1463,6 +1474,21 @@ mod tests {
         // Deepseek must NOT receive the Kimi-style budget-token param.
         let value = serde_json::to_value(&req).unwrap();
         assert!(value.get("thinking").is_none_or(|v| v.is_null()), "{value}");
+
+        // Its trained DSML tool format is taught instead of the TOOL line.
+        let backend = OpenAiCompatible::from_config(&config);
+        assert_eq!(
+            backend.preferred_tool_protocol(),
+            Some(crate::tools::ToolProtocol::DeepseekDsml)
+        );
+    }
+
+    #[test]
+    fn non_deepseek_backends_have_no_preferred_protocol() {
+        let backend = OpenAiCompatible::qwen("qwen3-max");
+        assert_eq!(backend.preferred_tool_protocol(), None);
+        let backend = OpenAiCompatible::kimi_coding("kimi-for-coding", None);
+        assert_eq!(backend.preferred_tool_protocol(), None);
     }
 
     #[tokio::test]

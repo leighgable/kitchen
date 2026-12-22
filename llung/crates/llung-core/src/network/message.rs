@@ -124,9 +124,9 @@ pub struct ChatMessage {
     pub kind: MessageKind,
     pub content: String,
     /// Optional multimodal input: ONE image alongside the text.
-    /// Multimodal backends (SenseNova + mmproj) render it as an image
-    /// input; text-only backends degrade to a placeholder and never
-    /// see the key. `skip_serializing_if` keeps the wire format
+    /// Multimodal backends (local vision models, Claude) render it as
+    /// an image input; text-only backends degrade to a placeholder and
+    /// never see the key. `skip_serializing_if` keeps the wire format
     /// unchanged for text-only messages, so old peers stay compatible
     /// both directions (serde `default` fills `None` on read).
     #[serde(default, skip_serializing_if = "Option::is_none")]

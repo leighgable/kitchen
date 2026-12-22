@@ -414,7 +414,7 @@ fn human_size(n: u64) -> String {
 // ---------------------------------------------------------------------------
 
 const BACKENDS: &[(&str, &str)] = &[
-    ("llamacpp", "local llama.cpp :9931 (SenseNova 9B)"),
+    ("llamacpp", "local llama.cpp :9931 (any served model)"),
     ("lemonade", "local Lemonade :13305 (LFM2.5)"),
     ("ollama", "Ollama cloud · needs API key"),
     ("kimi-coding", "Kimi for Coding · needs API key"),
@@ -427,7 +427,7 @@ const BACKENDS: &[(&str, &str)] = &[
 /// model each; cloud catalogs list the ids worth typing.
 fn models_for(kind: BackendKind) -> &'static [(&'static str, &'static str)] {
     match kind {
-        BackendKind::LlamaCpp => &[("sensenova-9b", "local llama.cpp :9931 (SenseNova U1.5 8B)")],
+        BackendKind::LlamaCpp => &[("llama-local", "local llama.cpp :9931 (auto-discovered)")],
         BackendKind::Lemonade => &[("LFM2.5-8B-A1B", "local Lemonade :13305")],
         BackendKind::Ollama => &[
             ("gemma4:31b", "cheapest inference"),
@@ -629,7 +629,7 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
         Some(("model", frag)) => {
             // Models depend on the backend already typed (default:
             // llamacpp) — `/agent spawn scout backend=kimi model=` lists
-            // Kimi ids, not SenseNova.
+            // Kimi ids, not the local model's.
             let kind = toks
                 .iter()
                 .find_map(|t| t.strip_prefix("backend="))
@@ -898,8 +898,8 @@ mod tests {
         // No backend typed yet: the default backend's single model.
         let text = "/agent spawn scout model=";
         let c = for_input(text, text.len(), "").unwrap();
-        assert_eq!(labels(&c), vec!["sensenova-9b"]);
-        assert_eq!(c.items[0].replace, "model=sensenova-9b ");
+        assert_eq!(labels(&c), vec!["llama-local"]);
+        assert_eq!(c.items[0].replace, "model=llama-local ");
     }
 
     #[test]

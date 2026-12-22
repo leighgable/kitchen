@@ -12,7 +12,7 @@ pub const ANTHROPIC_COMPRESSOR_MODEL: &str = "claude-haiku-4-5";
 /// only used until `discover_model()` (or a failed spawn's `probe()`
 /// warning) replaces it with the live id. Override with
 /// `LLUNG_LLAMA_MODEL`.
-pub const LLAMA_FALLBACK_MODEL: &str = "sensenova-9b";
+pub const LLAMA_FALLBACK_MODEL: &str = "llama-local";
 /// Default Qwen model id when a spawn line names none. Override with
 /// `LLUNG_QWEN_MODEL`.
 pub const QWEN_DEFAULT_MODEL: &str = "qwen3-max";

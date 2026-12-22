@@ -17,8 +17,9 @@
   Settings. A sleeping laptop is an offline peer.
 
   The local model server (llama-server) is a SIBLING service, not a
-  child of this one — run scripts/serve-sensenova.sh under its own
-  LaunchAgent/systemd unit so restarting either side is independent.
+  child of this one — run any OpenAI-compatible llama-server on port
+  9931 under its own LaunchAgent/systemd unit so restarting either side
+  is independent.
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">

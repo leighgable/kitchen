@@ -4,9 +4,9 @@
 /// key from `llung_core::secrets`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
-    /// llama.cpp's llama-server on the pinned sensenova-loop fork,
-    /// serving SenseNova U1.5 8B (vision-capable via --mmproj) on port
-    /// 9931. Model id is auto-discovered from `/v1/models` at spawn.
+    /// llama.cpp's llama-server (OpenAI-compatible, any model GGUF the
+    /// operator serves — vision-capable via --mmproj) on port 9931.
+    /// Model id is auto-discovered from `/v1/models` at spawn.
     LlamaCpp,
     /// Lemonade server (OpenAI-compatible) on port 13305.
     Lemonade,
@@ -142,7 +142,7 @@ pub struct ModelProfile {
 }
 
 impl ModelProfile {
-    /// Small local models (SenseNova, LFM) — and the default.
+    /// Small local models (LFM and friends) — and the default.
     pub fn small_model() -> Self {
         Self {
             context_budget: crate::models::DEFAULT_CONTEXT_BUDGET,

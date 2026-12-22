@@ -22,9 +22,9 @@ interpreters agents use ahead of the ones on `PATH`. Both are stored in
 `~/.config/llung/runtime.json`; the environment variables win over the
 saved values.
 
-The server runs in llama-server router mode: next to SenseNova it serves
-SmolVLM (`smolvlm` preset, fetched from HF on first start), which
-compresses agent history into a 32k-byte view. Override with
+The server runs in llama-server router mode: next to the agent's model
+it can serve SmolVLM (`smolvlm` preset, fetched from HF on first start),
+which compresses agent history into a 32k-byte view. Override with
 `LLUNG_SMOLVLM_HF` / `LLUNG_SMOLVLM_GGUF` (server) and
 `LLUNG_SMOLVLM_MODEL` (model id the agent requests).
 
@@ -103,10 +103,10 @@ agent its places, so it doesn't guess paths.
 
 Tool calls: each agent's prompt teaches the tool-call format its model
 was trained on, read from the model's chat template (llama-server
-`/props`): Qwen-family XML (`<tool_call><function=…>`, e.g. SenseNova),
-Hermes JSON, or else a compact `TOOL {...}` line (cloud models).
-`LLUNG_TOOL_PROTOCOL=line|xml|hermes` overrides. All formats are parsed
-regardless. A reply that looks like a tool call but doesn't parse is
+`/props`): Qwen-family XML (`<tool_call><function=…>`), Hermes JSON,
+Deepseek DSML, or else a compact `TOOL {...}` line (cloud models).
+`LLUNG_TOOL_PROTOCOL=line|xml|hermes|dsml` overrides. All formats are
+parsed regardless. A reply that looks like a tool call but doesn't parse is
 fed back with the exact format, never published: published markup
 becomes history the model imitates.
 

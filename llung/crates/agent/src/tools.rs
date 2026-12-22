@@ -687,9 +687,9 @@ pub fn unavailable_reason(name: &str) -> Option<&'static str> {
 /// How the model is asked to write a tool call. The harness parses all
 /// of them either way ([`parse_tool_call`]); this only picks what the
 /// prompt TEACHES. Models trained on a native tool format follow their
-/// own format far more reliably than ours: SenseNova (Qwen-family
-/// template) told to write `TOOL {...}` blended the two into markup
-/// nothing could parse, 4/4 replies; told its native XML, 4/4 clean.
+/// own format far more reliably than ours: a local Qwen-family model
+/// told to write `TOOL {...}` blended the two into markup nothing
+/// could parse, 4/4 replies; told its native XML, 4/4 clean.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolProtocol {
     /// `TOOL {"name":…,"arguments":{…}}` — compact, for models without
@@ -697,11 +697,15 @@ pub enum ToolProtocol {
     #[default]
     Line,
     /// `<tool_call><function=NAME><parameter=K>v</parameter>…` —
-    /// Qwen3-coder / Qwen3.5 / SenseNova chat templates.
+    /// Qwen3-coder / Qwen3.5 and other Qwen-family chat templates.
     QwenXml,
     /// `<tool_call>{"name":…,"arguments":{…}}</tool_call>` — Hermes /
     /// Qwen2.5 chat templates.
     HermesJson,
+    /// `<|DSML|>calls>…` — Deepseek's native tool markup (V3.2, seen
+    /// live wrapping the TOOL line into an unparsable hybrid when the
+    /// model's own format was not taught).
+    DeepseekDsml,
 }
 
 impl ToolProtocol {
@@ -711,6 +715,7 @@ impl ToolProtocol {
             "line" | "tool" => Some(Self::Line),
             "xml" | "qwen" | "qwen-xml" => Some(Self::QwenXml),
             "hermes" | "json" => Some(Self::HermesJson),
+            "dsml" | "deepseek" => Some(Self::DeepseekDsml),
             _ => None,
         }
     }
@@ -719,7 +724,9 @@ impl ToolProtocol {
     /// (llama-server's `/props`): the template spells out the format it
     /// renders tool calls in.
     pub fn from_chat_template(template: &str) -> Self {
-        if template.contains("<function=") {
+        if template.contains("<|DSML|>") {
+            Self::DeepseekDsml
+        } else if template.contains("<function=") {
             Self::QwenXml
         } else if template.contains("<tool_call>") {
             Self::HermesJson
@@ -737,6 +744,11 @@ impl ToolProtocol {
             }
             Self::HermesJson => {
                 "<tool_call>\n{\"name\": \"TOOL_NAME\", \"arguments\": {...}}\n</tool_call>"
+            }
+            Self::DeepseekDsml => {
+                "<|DSML|>calls>\n<|DSML|>invoke name=\"TOOL_NAME\">\n\
+                 <|DSML|>parameter name=\"ARG_NAME\" string=\"true\">value</|DSML|>parameter>\n\
+                 </|DSML|>invoke>\n</|DSML|>calls>"
             }
         }
     }
@@ -761,6 +773,7 @@ pub fn looks_like_tool_markup(text: &str) -> bool {
         || text.contains("<function=")
         || text.contains("<tool name=")
         || text.contains("<|open|call tool=")
+        || text.contains("<|DSML|")
         || text.lines().any(|l| l.trim_start().starts_with("TOOL {"))
 }
 
@@ -784,7 +797,7 @@ fn markup_names<'a>(text: &'a str, marker: &'a str) -> impl Iterator<Item = Stri
 /// feedback. Pseudo-wrappers (`<function=arguments>`, `<function=tool>`)
 /// are skipped; the real name lives in their JSON body.
 pub fn attempted_tool_name(text: &str) -> Option<String> {
-    for marker in ["<|open|call tool=", "<function=", "<tool name="] {
+    for marker in ["<|open|call tool=", "<function=", "<tool name=", "<|DSML|>invoke name="] {
         for name in markup_names(text, marker) {
             if name.is_empty() || name == "arguments" || name == "tool" {
                 continue;
@@ -1153,8 +1166,9 @@ pub struct ToolCall {
 ///   TOOL landscape {"expr":"sin(x)"}                          (bare name)
 ///
 /// Models trained on a native tool format often ignore the TOOL line
-/// and emit their own markup instead (SenseNova / Qwen-family chat
-/// templates). Those are accepted too — see [`parse_native_tool_call`].
+/// and emit their own markup instead (Qwen-family chat templates,
+/// Deepseek's DSML). Those are accepted too — see
+/// [`parse_native_tool_call`].
 pub fn parse_tool_call(reply: &str) -> Option<ToolCall> {
     parse_tool_line(reply).or_else(|| parse_native_tool_call(reply))
 }
@@ -1183,12 +1197,17 @@ fn parse_tool_line(reply: &str) -> Option<ToolCall> {
 ///
 ///   <tool_call>{"name":"glob","arguments":{...}}</tool_call>       (Hermes / Qwen2.5)
 ///   <function=glob><parameter=pattern>**/*.csv</parameter></function> (Qwen3-coder)
-///   <function=glob><function=arguments>{...}</function>              (SenseNova, seen live)
+///   <function=glob><function=arguments>{...}</function>              (Qwen-family local model, seen live)
 ///   <|open|call tool="glob" ... argument key="k" type="t" ...        (Kimi, seen live)
 ///
 /// The name must be in the catalog, so prose mentioning these tags
 /// doesn't trigger anything.
 fn parse_native_tool_call(reply: &str) -> Option<ToolCall> {
+    // Deepseek's DSML (V3.2): the model's trained tool format, emitted
+    // even when the prompt taught the TOOL line.
+    if let Some(call) = parse_dsml_call(reply) {
+        return Some(call);
+    }
     // Kimi/Moonshot internal tool markup leaking through as text (the
     // provider served the special tokens decoded to <|open|/<|sep|/
     // <|close| placeholders instead of native tool_calls).
@@ -1228,8 +1247,8 @@ fn parse_native_tool_call(reply: &str) -> Option<ToolCall> {
             });
         }
     }
-    // <tool name="glob" arguments={...}> — a hybrid SenseNova invented
-    // when taught the TOOL line (arguments bare, or quoted with '…' or
+    // <tool name="glob" arguments={...}> — a hybrid a local model
+    // invented when taught the TOOL line (arguments bare, or quoted with '…' or
     // even "…" around unescaped JSON): take the first JSON object after
     // `arguments=`.
     let mut search = reply;
@@ -1271,6 +1290,87 @@ fn parse_native_tool_call(reply: &str) -> Option<ToolCall> {
         }
     }
     None
+}
+
+/// Deepseek's DSML tool-call markup, as emitted live (deepseek-chat,
+/// harness taught the TOOL line; the model answered in its native
+/// format instead):
+///
+///   <|DSML|>calls>
+///   <|DSML|>invoke name="bash">
+///   <|DSML|>parameter name="arguments" string="false">{"cmd": "ls"}</|DSML|>parameter>
+///   </|DSML|>invoke>
+///   </|DSML|>calls>
+///
+/// and in the per-parameter form (one `<parameter>` per argument;
+/// `string="true"` marks raw-text values, `string="false"` values
+/// that parse as JSON keep their type):
+///
+///   <|DSML|>invoke name="grep">
+///   <|DSML|>parameter name="pattern" string="true">fn main</|DSML|>parameter>
+///   <|DSML|>parameter name="path" string="true">src/</|DSML|>parameter>
+///   </|DSML|>invoke>
+///
+/// A single parameter literally named `arguments` holding a JSON
+/// object is unwrapped to that object (the model's bundling of the
+/// whole argument list, seen live). Only the first invoke is taken —
+/// ToolCall is singular in this harness.
+fn parse_dsml_call(reply: &str) -> Option<ToolCall> {
+    const INVOKE: &str = "<|DSML|>invoke name=";
+    let pos = reply.find(INVOKE)?;
+    let after = &reply[pos + INVOKE.len()..];
+    let name: String = after
+        .trim_start_matches(['"', '\''])
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
+        .collect();
+    if !is_known_tool(&name) {
+        return None;
+    }
+    let mut map = serde_json::Map::new();
+    let mut rest = after;
+    const PARAM: &str = "<|DSML|>parameter name=";
+    while let Some(p) = rest.find(PARAM) {
+        rest = &rest[p + PARAM.len()..];
+        let Some(hdr_end) = rest.find('>') else { break };
+        let header = &rest[..hdr_end];
+        let key = header
+            .trim_start_matches(['"', '\''])
+            .split(['"', '\''])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let raw_string = header.contains("string=\"true\"") || header.contains("string='true'");
+        rest = &rest[hdr_end + 1..];
+        let end = rest.find("</|DSML|>parameter>").unwrap_or(rest.len());
+        let raw = &rest[..end];
+        rest = &rest[end..];
+        let value = if raw_string {
+            serde_json::Value::String(dedent_block(raw))
+        } else {
+            serde_json::from_str::<serde_json::Value>(raw.trim())
+                .unwrap_or_else(|_| serde_json::Value::String(dedent_block(raw)))
+        };
+        if !key.is_empty() {
+            map.insert(key, value);
+        }
+    }
+    if map.is_empty() {
+        return None;
+    }
+    if map.len() == 1 {
+        if let Some(serde_json::Value::Object(obj)) = map.remove("arguments") {
+            return Some(ToolCall {
+                name,
+                arguments: serde_json::Value::Object(obj).to_string(),
+            });
+        }
+    }
+    Some(ToolCall {
+        name,
+        arguments: serde_json::Value::Object(map).to_string(),
+    })
 }
 
 /// Kimi/Moonshot's internal tool-call format with its special tokens
@@ -1553,11 +1653,12 @@ mod tests {
 
     #[test]
     fn parses_native_tool_markup() {
-        // Exactly what SenseNova emitted live (published as text before).
+        // Exactly what a local Qwen-family model emitted live
+        // (published as text before).
         let call = parse_tool_call(
             "<tool_call>\n<function=glob>\n<function=arguments>\n{\"pattern\": \"**/flights.csv\", \"path\": \"/home/leigh/Code/llung\"}\n</function>\n</tool_call>",
         )
-        .expect("sensenova markup");
+        .expect("qwen-family markup");
         assert_eq!(call.name, "glob");
         let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
         assert_eq!(args["pattern"], "**/flights.csv");
@@ -1584,7 +1685,7 @@ mod tests {
         .expect("string arguments");
         assert!(call.arguments.contains("\"pattern\":\"x\""));
 
-        // The hybrid SenseNova invented (all three quoting styles seen live).
+        // The hybrid a local model invented (all three quoting styles seen live).
         for reply in [
             "<tool_call>\n<tool name=\"glob\" arguments={\"pattern\":\"**/*.csv\"}}\n</tool_call>",
             "<tool_call>\n<tool name=\"plot_device\" arguments=\"{\"path\":\"/d/b.csv\",\"kind\":\"histogram\"}\">\n</tool_call>",
@@ -1774,7 +1875,16 @@ mod tests {
             ToolProtocol::from_chat_template("<tool_call>\\n{\"name\": ..."),
             ToolProtocol::HermesJson
         );
+        assert_eq!(
+            ToolProtocol::from_chat_template("...<|DSML|>calls>..."),
+            ToolProtocol::DeepseekDsml
+        );
         assert_eq!(ToolProtocol::from_chat_template("{{ messages }}"), ToolProtocol::Line);
+        assert_eq!(ToolProtocol::parse("dsml"), Some(ToolProtocol::DeepseekDsml));
+        assert_eq!(
+            ToolProtocol::parse("deepseek"),
+            Some(ToolProtocol::DeepseekDsml)
+        );
         let places = crate::places::Places::fixed("/w", "/r", vec![]);
         let xml = tool_instructions(&places, ToolProtocol::QwenXml);
         assert!(xml.contains("<function=TOOL_NAME>") && !xml.contains("TOOL {"));
@@ -1784,6 +1894,58 @@ mod tests {
         // Whatever we teach must round-trip through the parser.
         let taught = "<tool_call>\n<function=glob>\n<parameter=pattern>\n*.csv\n</parameter>\n</function>\n</tool_call>";
         assert_eq!(parse_tool_call(taught).unwrap().name, "glob");
+        // DSML: what `protocol.format()` teaches must round-trip too.
+        let dsml = tool_instructions(&places, ToolProtocol::DeepseekDsml);
+        assert!(dsml.contains("<|DSML|>invoke name=") && !dsml.contains("TOOL {"));
+        let taught = "<|DSML|>calls>\n<|DSML|>invoke name=\"glob\">\n\
+                      <|DSML|>parameter name=\"pattern\" string=\"true\">*.csv</|DSML|>parameter>\n\
+                      </|DSML|>invoke>\n</|DSML|>calls>";
+        assert_eq!(parse_tool_call(taught).unwrap().name, "glob");
+    }
+
+    #[test]
+    fn parses_deepseek_dsml() {
+        // Exactly what deepseek-chat emitted live: the whole argument
+        // list bundled as one `arguments` parameter holding a JSON object.
+        let reply = "<|DSML|>calls>\n<|DSML|>invoke name=\"bash\">\n\
+                       <|DSML|>parameter name=\"arguments\" string=\"false\">{\"cmd\": \"ls -la\"}</|DSML|>parameter>\n\
+                       </|DSML|>invoke>\n</|DSML|>calls>";
+        let call = parse_tool_call(reply).expect("dsml bundled args");
+        assert_eq!(call.name, "bash");
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(args["cmd"], "ls -la");
+
+        // Per-parameter form: string="true" stays raw text,
+        // string="false" keeps its JSON type.
+        let reply = "<|DSML|>invoke name=\"zoom\">\n\
+                       <|DSML|>parameter name=\"start\" string=\"false\">56</|DSML|>parameter>\n\
+                       <|DSML|>parameter name=\"end\" string=\"false\">58</|DSML|>parameter>\n\
+                       </|DSML|>invoke>";
+        let call = parse_tool_call(reply).expect("dsml per-parameter");
+        assert_eq!(call.name, "zoom");
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(args["start"], 56);
+        assert_eq!(args["end"], 58);
+
+        // Multi-line string values (repl code) survive dedented.
+        let reply = "<|DSML|>invoke name=\"repl\">\n\
+                       <|DSML|>parameter name=\"input\" string=\"true\">\n\
+                       import torch\n\
+                       print(torch.cuda.is_available())\n\
+                       </|DSML|>parameter>\n</|DSML|>invoke>";
+        let call = parse_tool_call(reply).expect("dsml repl code");
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(
+            args["input"],
+            "import torch\nprint(torch.cuda.is_available())"
+        );
+
+        assert!(looks_like_tool_markup(reply));
+        assert!(parse_tool_call("<|DSML|>invoke name=\"rm_rf\">").is_none());
+        assert_eq!(
+            attempted_tool_name("<|DSML|>invoke name=\"bash\">").as_deref(),
+            Some("bash")
+        );
     }
 
     #[test]

@@ -181,7 +181,7 @@ impl ClientCore {
         };
         // Multimodal input: resolve attachment cids
         // against the media cache so a vision backend
-        // (SenseNova + mmproj, Claude) can SEE images the
+        // (local vision backends, Claude) can SEE images the
         // chat carries — the agent's own published plots
         // included. A dedicated connection: rusqlite
         // `Connection` is Send but not Sync.
