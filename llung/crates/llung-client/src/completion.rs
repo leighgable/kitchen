@@ -448,8 +448,8 @@ fn models_for(kind: BackendKind) -> &'static [(&'static str, &'static str)] {
             ("qwen-turbo", "fast and cheap"),
         ],
         BackendKind::Deepseek => &[
-            ("deepseek-chat", "default · V3.2 chat"),
-            ("deepseek-reasoner", "R1 reasoning model"),
+            ("deepseek-flash", "default · fast"),
+            ("deepseek-v4-pro", "reasoning model"),
         ],
     }
 }
@@ -525,7 +525,11 @@ fn invite_completion(
         None => (token, None),
     };
     let dup = |name: &str| {
-        peers.iter().filter(|(_, n, _)| n.eq_ignore_ascii_case(name)).count() > 1
+        peers
+            .iter()
+            .filter(|(_, n, _)| n.eq_ignore_ascii_case(name))
+            .count()
+            > 1
     };
 
     let mut scored: Vec<(u32, &String, &String, &Option<bool>)> = Vec::new();
