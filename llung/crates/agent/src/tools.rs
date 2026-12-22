@@ -746,9 +746,9 @@ impl ToolProtocol {
                 "<tool_call>\n{\"name\": \"TOOL_NAME\", \"arguments\": {...}}\n</tool_call>"
             }
             Self::DeepseekDsml => {
-                "<|DSML|>calls>\n<|DSML|>invoke name=\"TOOL_NAME\">\n\
-                 <|DSML|>parameter name=\"ARG_NAME\" string=\"true\">value</|DSML|>parameter>\n\
-                 </|DSML|>invoke>\n</|DSML|>calls>"
+                "<｜DSML｜>calls>\n<｜DSML｜>invoke name=\"TOOL_NAME\">\n\
+                 <｜DSML｜>parameter name=\"ARG_NAME\" string=\"true\">value</｜DSML｜>parameter>\n\
+                 </｜DSML｜>invoke>\n</｜DSML｜>calls>"
             }
         }
     }
@@ -774,6 +774,8 @@ pub fn looks_like_tool_markup(text: &str) -> bool {
         || text.contains("<tool name=")
         || text.contains("<|open|call tool=")
         || text.contains("<|DSML|")
+        // Deepseek streams DSML with FULLWIDTH bars (｜, U+FF5C), not ASCII.
+        || text.contains("<｜")
         || text.lines().any(|l| l.trim_start().starts_with("TOOL {"))
 }
 
@@ -803,6 +805,20 @@ pub fn attempted_tool_name(text: &str) -> Option<String> {
                 continue;
             }
             return Some(name);
+        }
+    }
+    // DSML: `…DSML… invoke name="bash"` in either bar form.
+    if let Some(pos) = text.find("invoke name=") {
+        if text[..pos].contains("DSML") {
+            let after = &text[pos + "invoke name=".len()..];
+            let name: String = after
+                .trim_start_matches(['"', '\''])
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
         }
     }
     // TOOL {"name": ...} or the bare-name TOOL landscape {...} form.
@@ -1292,74 +1308,148 @@ fn parse_native_tool_call(reply: &str) -> Option<ToolCall> {
     None
 }
 
-/// Deepseek's DSML tool-call markup, as emitted live (deepseek-chat,
-/// harness taught the TOOL line; the model answered in its native
-/// format instead):
+/// Deepseek's DSML tool-call markup, as emitted live (deepseek-chat):
 ///
-///   <|DSML|>calls>
-///   <|DSML|>invoke name="bash">
-///   <|DSML|>parameter name="arguments" string="false">{"cmd": "ls"}</|DSML|>parameter>
-///   </|DSML|>invoke>
-///   </|DSML|>calls>
+///   <｜DSML｜>calls>
+///   <｜DSML｜>invoke name="bash">
+///   <｜DSML｜>parameter name="arguments" string="false">{"cmd": "ls"}</｜DSML｜>parameter>
+///   </｜DSML｜>invoke>
+///   </｜DSML｜>calls>
 ///
-/// and in the per-parameter form (one `<parameter>` per argument;
-/// `string="true"` marks raw-text values, `string="false"` values
-/// that parse as JSON keep their type):
-///
-///   <|DSML|>invoke name="grep">
-///   <|DSML|>parameter name="pattern" string="true">fn main</|DSML|>parameter>
-///   <|DSML|>parameter name="path" string="true">src/</|DSML|>parameter>
-///   </|DSML|>invoke>
-///
-/// A single parameter literally named `arguments` holding a JSON
-/// object is unwrapped to that object (the model's bundling of the
-/// whole argument list, seen live). Only the first invoke is taken —
-/// ToolCall is singular in this harness.
+/// The bars are FULLWIDTH `｜` (U+FF5C) in what the API streams — one
+/// or two per side, occasionally ASCII — so this parses by splitting
+/// on the literal `DSML` and reading the tag pieces around it, rather
+/// than matching fixed marker strings. Two argument shapes: the
+/// per-parameter form above (`string="true"` marks raw-text values,
+/// `string="false"` values that parse as JSON keep their type), and a
+/// single parameter literally named `arguments` holding the whole JSON
+/// object (the model's bundling, seen live). Only the first invoke is
+/// taken — ToolCall is singular in this harness.
 fn parse_dsml_call(reply: &str) -> Option<ToolCall> {
-    const INVOKE: &str = "<|DSML|>invoke name=";
-    let pos = reply.find(INVOKE)?;
-    let after = &reply[pos + INVOKE.len()..];
-    let name: String = after
-        .trim_start_matches(['"', '\''])
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == ':')
-        .collect();
-    if !is_known_tool(&name) {
+    // Fullwidth bars break literal marker matching, so tags are matched
+    // on a normalized COPY (｜ -> '|') while VALUES are sliced out of
+    // the ORIGINAL chars at the same char positions (the mapping is
+    // 1:1). A `string="true"` value therefore survives untouched even
+    // if it contains a fullwidth bar; a JSON-typed (`string="false"`)
+    // value is parsed on normalized text, where a fullwidth bar inside
+    // a string argument would come back ASCII — rare, and the failure
+    // mode is a wrong argument, not a lost call.
+    let orig: Vec<char> = reply.chars().collect();
+    let norm: Vec<char> = orig.iter().map(|c| if *c == '｜' { '|' } else { *c }).collect();
+    let first = find_chars(&norm, "DSML")?;
+    // The first DSML must sit inside a tag opener: '<' + bars.
+    let bars = norm[..first].iter().rev().take_while(|c| **c == '|').count();
+    if bars == 0 || first < bars + 1 || norm[first - bars - 1] != '<' {
         return None;
     }
+    let mut name: Option<String> = None;
     let mut map = serde_json::Map::new();
-    let mut rest = after;
-    const PARAM: &str = "<|DSML|>parameter name=";
-    while let Some(p) = rest.find(PARAM) {
-        rest = &rest[p + PARAM.len()..];
-        let Some(hdr_end) = rest.find('>') else { break };
-        let header = &rest[..hdr_end];
-        let key = header
-            .trim_start_matches(['"', '\''])
-            .split(['"', '\''])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let raw_string = header.contains("string=\"true\"") || header.contains("string='true'");
-        rest = &rest[hdr_end + 1..];
-        let end = rest.find("</|DSML|>parameter>").unwrap_or(rest.len());
-        let raw = &rest[..end];
-        rest = &rest[end..];
-        let value = if raw_string {
-            serde_json::Value::String(dedent_block(raw))
-        } else {
-            serde_json::from_str::<serde_json::Value>(raw.trim())
-                .unwrap_or_else(|_| serde_json::Value::String(dedent_block(raw)))
-        };
-        if !key.is_empty() {
-            map.insert(key, value);
+    // The first DSML is itself the first tag (`<|DSML|>calls>` opener or
+    // a bare `<|DSML|>invoke` — both occur); start AT it.
+    let mut search_from = first;
+    while let Some(rel) = find_chars(&norm[search_from..], "DSML") {
+        let at = search_from + rel;
+        // Keyword after the marker: bars, then EITHER '>' (ASCII form
+        // `<|DSML|>invoke …>`) or whitespace (fullwidth form
+        // `<｜｜DSML｜｜ invoke …>`), then the keyword's letters.
+        let mut i = at + 4;
+        while norm.get(i) == Some(&'|') {
+            i += 1;
+        }
+        if norm.get(i) == Some(&'>') {
+            i += 1;
+        }
+        while norm.get(i).is_some_and(|c| c.is_whitespace()) {
+            i += 1;
+        }
+        let kw_start = i;
+        while norm.get(i).is_some_and(|c| c.is_alphabetic()) {
+            i += 1;
+        }
+        let keyword: String = norm[kw_start..i].iter().collect();
+        match keyword.as_str() {
+            "invoke" => {
+                // First call only; a second invoke ends collection for
+                // the first (ToolCall is singular in this harness).
+                if name.is_some() {
+                    break;
+                }
+                let gt = i + find_chars(&norm[i..], ">")?;
+                let header: String = norm[i..gt].iter().collect();
+                let n = dsml_attr(&header, "name")?;
+                if !is_known_tool(&n) {
+                    return None;
+                }
+                name = Some(n);
+                search_from = gt + 1;
+            }
+            "parameter" if name.is_some() => {
+                let gt = i + find_chars(&norm[i..], ">")?;
+                let header: String = norm[i..gt].iter().collect();
+                let Some(key) = dsml_attr(&header, "name") else {
+                    // A closing tag we should never land on; skip it
+                    // rather than failing the whole parse.
+                    search_from = gt + 1;
+                    continue;
+                };
+                let raw_string = dsml_attr(&header, "string")
+                    .map(|v| v == "true")
+                    .unwrap_or(false);
+                // Value: after the header's '>' up to this tag's
+                // closing '</' + bars + 'DSML'. Redirects mean the
+                // value can contain '>' and '<', so only the DSML
+                // closing opener bounds it.
+                let value_at = gt + 1;
+                let mut value_end = norm.len();
+                let mut after_close = norm.len();
+                let mut scan = value_at;
+                while let Some(p) = find_chars(&norm[scan..], "</") {
+                    let cstart = scan + p;
+                    let mut j = cstart + 2;
+                    while norm.get(j) == Some(&'|') {
+                        j += 1;
+                    }
+                    if find_chars(&norm[j..], "DSML") == Some(0) {
+                        value_end = cstart;
+                        // Resume past this closing tag, else the loop
+                        // re-reads its DSML as a new tag and chokes on
+                        // the empty header. The tag ends at the '>'
+                        // before the next '<' — the ASCII closer is
+                        // `</|DSML|>parameter>` (marker's own '>' then
+                        // the keyword), the fullwidth one
+                        // `</｜｜DSML｜｜ parameter>` (one '>' total).
+                        let region_end = find_chars(&norm[j..], "<")
+                            .map(|p| j + p)
+                            .unwrap_or(norm.len());
+                        let cgt = find_chars(&norm[j..region_end], ">")
+                            .map(|p| j + p)
+                            .unwrap_or(region_end);
+                        after_close = (cgt + 1).min(norm.len());
+                        break;
+                    }
+                    scan = cstart + 2;
+                }
+                let typed: String = norm[value_at..value_end].iter().collect();
+                let raw: String = orig[value_at..value_end].iter().collect();
+                let raw = raw.trim();
+                let value = if raw_string {
+                    serde_json::Value::String(dedent_block(raw))
+                } else {
+                    serde_json::from_str::<serde_json::Value>(typed.trim())
+                        .unwrap_or_else(|_| serde_json::Value::String(dedent_block(raw)))
+                };
+                map.insert(key, value);
+                search_from = after_close;
+            }
+            _ => {
+                search_from = at + 4;
+            }
         }
     }
-    if map.is_empty() {
-        return None;
-    }
+    let name = name?;
     if map.len() == 1 {
+        // The model bundles the whole argument list into one parameter
+        // literally named `arguments` holding the JSON object.
         if let Some(serde_json::Value::Object(obj)) = map.remove("arguments") {
             return Some(ToolCall {
                 name,
@@ -1371,6 +1461,23 @@ fn parse_dsml_call(reply: &str) -> Option<ToolCall> {
         name,
         arguments: serde_json::Value::Object(map).to_string(),
     })
+}
+
+/// First index of `needle` in a char slice.
+fn find_chars(hay: &[char], needle: &str) -> Option<usize> {
+    let n: Vec<char> = needle.chars().collect();
+    if n.is_empty() || hay.len() < n.len() {
+        return None;
+    }
+    (0..=hay.len() - n.len()).find(|&i| hay[i..i + n.len()] == n[..])
+}
+
+/// One `key="value"` attribute out of a DSML tag header.
+fn dsml_attr(header: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let at = header.find(&needle)? + needle.len();
+    let end = header[at..].find('"')? + at;
+    Some(header[at..end].to_string())
 }
 
 /// Kimi/Moonshot's internal tool-call format with its special tokens
@@ -1896,10 +2003,10 @@ mod tests {
         assert_eq!(parse_tool_call(taught).unwrap().name, "glob");
         // DSML: what `protocol.format()` teaches must round-trip too.
         let dsml = tool_instructions(&places, ToolProtocol::DeepseekDsml);
-        assert!(dsml.contains("<|DSML|>invoke name=") && !dsml.contains("TOOL {"));
-        let taught = "<|DSML|>calls>\n<|DSML|>invoke name=\"glob\">\n\
-                      <|DSML|>parameter name=\"pattern\" string=\"true\">*.csv</|DSML|>parameter>\n\
-                      </|DSML|>invoke>\n</|DSML|>calls>";
+        assert!(dsml.contains("<｜DSML｜>invoke name=") && !dsml.contains("TOOL {"));
+        let taught = "<｜DSML｜>calls>\n<｜DSML｜>invoke name=\"glob\">\n\
+                      <｜DSML｜>parameter name=\"pattern\" string=\"true\">*.csv</｜DSML｜>parameter>\n\
+                      </｜DSML｜>invoke>\n</｜DSML｜>calls>";
         assert_eq!(parse_tool_call(taught).unwrap().name, "glob");
     }
 
@@ -1946,6 +2053,44 @@ mod tests {
             attempted_tool_name("<|DSML|>invoke name=\"bash\">").as_deref(),
             Some("bash")
         );
+    }
+
+    #[test]
+    fn parses_deepseek_dsml_fullwidth_bars() {
+        // EXACTLY what the API streamed (stored raw in the DB before
+        // the parser understood it): FULLWIDTH bars (U+FF5C), two per
+        // side, a space between the marker and the keyword.
+        let reply = "\n\n<｜｜DSML｜｜ calls>\n\
+                       <｜｜DSML｜｜ invoke name=\"bash\">\n\
+                       <｜｜DSML｜｜ parameter name=\"arguments\" string=\"false\">{\"cmd\": \"cat /home/leigh/Code/llung/experiments/models/V27_FIXES.md; echo '=== grep ==='; grep -n \\\"JEPA_DATA\\\\|tokenized\\\" /home/leigh/.local/share/llung/runs/mux-cmhc-toy64-v27/driver.py | head -120\"}</｜｜DSML｜｜ parameter>\n\
+                       </｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+        let call = parse_tool_call(reply).expect("fullwidth dsml");
+        assert_eq!(call.name, "bash");
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(
+            args["cmd"],
+            "cat /home/leigh/Code/llung/experiments/models/V27_FIXES.md; echo '=== grep ==='; grep -n \"JEPA_DATA\\|tokenized\" /home/leigh/.local/share/llung/runs/mux-cmhc-toy64-v27/driver.py | head -120"
+        );
+        assert!(looks_like_tool_markup(reply));
+
+        // Per-parameter form with a redirect inside the JSON value:
+        // only the DSML closing tag bounds the value, never '>' or '<'.
+        let reply = "<｜DSML｜>invoke name=\"bash\">\n\
+                       <｜DSML｜>parameter name=\"arguments\" string=\"false\">{\"cmd\": \"echo hi > /tmp/x\", \"timeout_secs\": 30}</｜DSML｜>parameter>\n\
+                       </｜DSML｜>invoke>";
+        let call = parse_tool_call(reply).expect("redirect in value");
+        assert_eq!(call.name, "bash");
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(args["cmd"], "echo hi > /tmp/x");
+        assert_eq!(args["timeout_secs"], 30);
+
+        // Fullwidth bar inside a raw string value survives untouched.
+        let reply = "<｜DSML｜>invoke name=\"grep\">\n\
+                       <｜DSML｜>parameter name=\"pattern\" string=\"true\">a｜b</｜DSML｜>parameter>\n\
+                       </｜DSML｜>invoke>";
+        let call = parse_tool_call(reply).expect("fullwidth in value");
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).unwrap();
+        assert_eq!(args["pattern"], "a｜b");
     }
 
     #[test]
