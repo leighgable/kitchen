@@ -33,6 +33,16 @@ pub fn deepseek_default_model() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEEPSEEK_DEFAULT_MODEL.into())
 }
+/// Default NVIDIA NIM model id when a spawn line names none. Override with
+/// `LLUNG_NVIDIA_MODEL`.
+pub const NVIDIA_DEFAULT_MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+/// The default NVIDIA model id (`LLUNG_NVIDIA_MODEL` overrides).
+pub fn nvidia_default_model() -> String {
+    std::env::var("LLUNG_NVIDIA_MODEL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| NVIDIA_DEFAULT_MODEL.into())
+}
 /// Default ceiling (BYTES) for the history view fed to the agent's
 /// model (OptChat VIEW).
 pub const DEFAULT_CONTEXT_BUDGET: usize = 32_000;

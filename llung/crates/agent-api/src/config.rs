@@ -28,6 +28,10 @@ pub enum BackendKind {
     /// (api.deepseek.com). Keyring provider "deepseek"; base URL
     /// overridable with `LLUNG_DEEPSEEK_BASE_URL`.
     Deepseek,
+    /// NVIDIA NIM models over the OpenAI-compatible integrate.api.nvidia.com
+    /// endpoint. Keyring provider "nvidia"; base URL overridable with
+    /// `LLUNG_NVIDIA_BASE_URL`.
+    Nvidia,
 }
 
 impl BackendKind {
@@ -40,6 +44,7 @@ impl BackendKind {
             "anthropic" | "claude" => Some(Self::Anthropic),
             "qwen" | "qwencloud" | "dashscope" | "tongyi" => Some(Self::Qwen),
             "deepseek" | "ds" => Some(Self::Deepseek),
+            "nvidia" | "nim" => Some(Self::Nvidia),
             _ => None,
         }
     }
@@ -57,6 +62,7 @@ impl BackendKind {
             BackendKind::Anthropic => Some("anthropic"),
             BackendKind::Qwen => Some("qwen"),
             BackendKind::Deepseek => Some("deepseek"),
+            BackendKind::Nvidia => Some("nvidia"),
             BackendKind::LlamaCpp | BackendKind::Lemonade => None,
         }
     }
@@ -64,7 +70,7 @@ impl BackendKind {
     /// Every keyring provider (`/key list`): model backends, plus
     /// `github` (optional token for web_fetch: rate limits, private repos).
     pub const KEY_PROVIDERS: &'static [&'static str] =
-        &["kimi", "anthropic", "qwen", "deepseek", "github", "ollama"];
+        &["kimi", "anthropic", "qwen", "deepseek", "nvidia", "github", "ollama"];
 
     /// Model id when a spawn line names none.
     pub fn default_model(&self) -> String {
@@ -74,6 +80,7 @@ impl BackendKind {
             BackendKind::Anthropic => crate::models::ANTHROPIC_DEFAULT_MODEL.into(),
             BackendKind::Qwen => crate::models::qwen_default_model(),
             BackendKind::Deepseek => crate::models::deepseek_default_model(),
+            BackendKind::Nvidia => crate::models::nvidia_default_model(),
             BackendKind::LlamaCpp | BackendKind::Lemonade => AgentConfig::default().model,
         }
     }
@@ -180,7 +187,8 @@ impl ModelProfile {
             BackendKind::Anthropic
             | BackendKind::KimiCoding
             | BackendKind::Qwen
-            | BackendKind::Deepseek => Self::frontier(),
+            | BackendKind::Deepseek
+            | BackendKind::Nvidia => Self::frontier(),
             // The platform Kimi models keep the small-model shape they
             // were tuned with.
             BackendKind::LlamaCpp | BackendKind::Lemonade | BackendKind::Ollama => {
@@ -274,6 +282,8 @@ mod tests {
         assert_eq!(BackendKind::parse("Claude"), Some(BackendKind::Anthropic));
         assert_eq!(BackendKind::parse("deepseek"), Some(BackendKind::Deepseek));
         assert_eq!(BackendKind::parse("ds"), Some(BackendKind::Deepseek));
+        assert_eq!(BackendKind::parse("nvidia"), Some(BackendKind::Nvidia));
+        assert_eq!(BackendKind::parse("nim"), Some(BackendKind::Nvidia));
         assert_eq!(BackendKind::parse("openai"), None);
     }
 
@@ -293,10 +303,13 @@ mod tests {
         assert_eq!(BackendKind::Anthropic.key_provider(), Some("anthropic"));
         assert!(BackendKind::Deepseek.needs_api_key());
         assert_eq!(BackendKind::Deepseek.key_provider(), Some("deepseek"));
+        assert!(BackendKind::Nvidia.needs_api_key());
+        assert_eq!(BackendKind::Nvidia.key_provider(), Some("nvidia"));
         for kind in [
             BackendKind::Ollama,
             BackendKind::Anthropic,
             BackendKind::Deepseek,
+            BackendKind::Nvidia,
         ] {
             let provider = kind.key_provider().unwrap();
             assert!(

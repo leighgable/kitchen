@@ -421,6 +421,7 @@ const BACKENDS: &[(&str, &str)] = &[
     ("anthropic", "Anthropic cloud (Claude) · needs API key"),
     ("qwen", "Qwen cloud (MaaS) · needs API key"),
     ("deepseek", "Deepseek cloud · needs API key"),
+    ("nvidia", "NVIDIA NIM cloud · needs API key"),
 ];
 
 /// Static model catalog per backend. Local servers host exactly one
@@ -450,6 +451,10 @@ fn models_for(kind: BackendKind) -> &'static [(&'static str, &'static str)] {
         BackendKind::Deepseek => &[
             ("deepseek-flash", "default · fast"),
             ("deepseek-v4-pro", "reasoning model"),
+        ],
+        BackendKind::Nvidia => &[
+            ("nvidia/nemotron-3.5-super-vl-120b-a12b", "default · vision-language"),
+            ("moonshotai/kimi-k3.1-pro", "kimi 3.1 pro"),
         ],
     }
 }

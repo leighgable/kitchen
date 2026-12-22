@@ -11,7 +11,8 @@ use crate::config::{AgentConfig, BackendKind, ThinkingLevel};
 mod anthropic;
 pub use agent_api::models::{
     ANTHROPIC_COMPRESSOR_MODEL, ANTHROPIC_DEFAULT_MODEL, DEEPSEEK_DEFAULT_MODEL,
-    LLAMA_FALLBACK_MODEL, QWEN_DEFAULT_MODEL, deepseek_default_model, qwen_default_model,
+    LLAMA_FALLBACK_MODEL, NVIDIA_DEFAULT_MODEL, QWEN_DEFAULT_MODEL, deepseek_default_model,
+    nvidia_default_model, qwen_default_model,
 };
 pub use anthropic::Anthropic;
 
@@ -60,6 +61,10 @@ pub const QWEN_BASE_URL: &str = "https://token-plan.maas.qwencloudapi.com/compat
 /// `LLUNG_DEEPSEEK_BASE_URL` (e.g. the .cn mirror or an `/v1` alias —
 /// Deepseek accepts both forms).
 pub const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
+
+/// NVIDIA NIM OpenAI-compatible endpoint. Override with
+/// `LLUNG_NVIDIA_BASE_URL` (e.g. a self-hosted NIM server).
+pub const NVIDIA_BASE_URL: &str = "https://integrate.api.nvidia.com/v1";
 
 /// True for model ids that name a SmolVLM model.
 fn is_smolvlm_id(id: &str) -> bool {
@@ -465,6 +470,7 @@ impl OpenAiCompatible {
             BackendKind::KimiCoding => Self::kimi_coding("kimi-for-coding", None),
             BackendKind::Qwen => Self::qwen(qwen_default_model()),
             BackendKind::Deepseek => Self::deepseek(deepseek_default_model()),
+            BackendKind::Nvidia => Self::nvidia(nvidia_default_model()),
             // Anthropic speaks its own Messages API: use
             // `interface::Anthropic`. This only exists for exhaustiveness
             // (Anthropic's OpenAI-compatibility endpoint).
@@ -540,6 +546,23 @@ impl OpenAiCompatible {
         Self::new(base, model)
     }
 
+    /// NVIDIA NIM models over the OpenAI-compatible integrate.api.nvidia.com
+    /// endpoint. Base URL overridable with `LLUNG_NVIDIA_BASE_URL`; the
+    /// API key is loaded by the caller via
+    /// `llung_core::secrets::load_api_key("nvidia")` and attached with
+    /// `with_api_key` (never stored in `AgentConfig`).
+    ///
+    /// Thinking is not wired here: NIM's chat completions accept no
+    /// budget-token `thinking` param, so a `thinking=` spawn term is
+    /// ignored (like Qwen and Deepseek).
+    pub fn nvidia(model: impl Into<String>) -> Self {
+        let base = std::env::var("LLUNG_NVIDIA_BASE_URL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| NVIDIA_BASE_URL.into());
+        Self::new(base, model)
+    }
+
     /// Build a backend from an agent config: an explicit `model_url`
     /// wins, otherwise the configured `backend` picks the endpoint.
     pub fn from_config(config: &AgentConfig) -> Self {
@@ -550,6 +573,7 @@ impl OpenAiCompatible {
                 BackendKind::KimiCoding => Self::kimi_coding(config.model.clone(), config.thinking),
                 BackendKind::Qwen => Self::qwen(config.model.clone()),
                 BackendKind::Deepseek => Self::deepseek(config.model.clone()),
+                BackendKind::Nvidia => Self::nvidia(config.model.clone()),
                 BackendKind::LlamaCpp => {
                     let mut backend = Self::llamacpp_default();
                     // An explicit `model=` on the spawn line overrides
@@ -1488,6 +1512,41 @@ mod tests {
         let backend = OpenAiCompatible::qwen("qwen3-max");
         assert_eq!(backend.preferred_tool_protocol(), None);
         let backend = OpenAiCompatible::kimi_coding("kimi-for-coding", None);
+        assert_eq!(backend.preferred_tool_protocol(), None);
+        let backend = OpenAiCompatible::nvidia("nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert_eq!(backend.preferred_tool_protocol(), None);
+    }
+
+    #[test]
+    fn nvidia_backend_uses_the_nim_endpoint_and_omits_thinking() {
+        assert_eq!(BackendKind::parse("nvidia"), Some(BackendKind::Nvidia));
+        assert_eq!(BackendKind::parse("nim"), Some(BackendKind::Nvidia));
+        assert_eq!(BackendKind::Nvidia.key_provider(), Some("nvidia"));
+        assert!(BackendKind::Nvidia.needs_api_key());
+        assert_eq!(
+            crate::config::ModelProfile::for_backend(BackendKind::Nvidia),
+            crate::config::ModelProfile::frontier()
+        );
+
+        let config = AgentConfig {
+            model: "nvidia/nemotron-3.5-super-vl-120b-a12b".into(),
+            backend: BackendKind::Nvidia,
+            thinking: Some(ThinkingLevel::High), // ignored for NVIDIA
+            ..Default::default()
+        };
+        let backend = OpenAiCompatible::from_config(&config);
+        let req = backend.chat_request(&[], false);
+        assert_eq!(req.model, "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert!(
+            backend
+                .base_url
+                .starts_with("https://integrate.api.nvidia.com"),
+            "{}",
+            backend.base_url
+        );
+        // NVIDIA must NOT receive the Kimi-style budget-token param.
+        let value = serde_json::to_value(&req).unwrap();
+        assert!(value.get("thinking").is_none_or(|v| v.is_null()), "{value}");
         assert_eq!(backend.preferred_tool_protocol(), None);
     }
 
