@@ -52,6 +52,36 @@ final class InputEditingTests: XCTestCase {
         )
     }
 
+    func testSpawnFormStartsOnTheDefaults() {
+        func options(backend: String?, model: String?, thinking: String?) -> SpawnOptionsDto {
+            var options = spawnOptions()
+            options.defaultBackend = backend
+            options.defaultModel = model
+            options.defaultThinking = thinking
+            return options
+        }
+        var start = InputEditing.spawnFormStart(options(backend: nil, model: nil, thinking: nil))
+        XCTAssertEqual(start.backend, "llamacpp")
+        XCTAssertEqual(start.model, "")
+        XCTAssertEqual(start.thinking, "")
+
+        start = InputEditing.spawnFormStart(options(backend: "Anthropic", model: "claude-opus-4-5", thinking: "high"))
+        XCTAssertEqual(start.backend, "anthropic")
+        XCTAssertEqual(start.model, "claude-opus-4-5")
+        XCTAssertEqual(start.thinking, "high")
+
+        // A default model without a default backend belongs to the built-in one.
+        start = InputEditing.spawnFormStart(options(backend: nil, model: "my-gguf", thinking: "extreme"))
+        XCTAssertEqual(start.backend, "llamacpp")
+        XCTAssertEqual(start.model, "my-gguf")
+        XCTAssertEqual(start.thinking, "", "a level the catalogue lacks is left to the backend")
+
+        // A backend the catalogue lacks: the built-in one, without the model.
+        start = InputEditing.spawnFormStart(options(backend: "nope", model: "x", thinking: nil))
+        XCTAssertEqual(start.backend, "llamacpp")
+        XCTAssertEqual(start.model, "")
+    }
+
     func testAgentNames() {
         XCTAssertTrue(InputEditing.isAgentName("scout"))
         XCTAssertTrue(InputEditing.isAgentName("scout-2"))

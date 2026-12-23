@@ -18,7 +18,43 @@ pub use anthropic::Anthropic;
 
 /// Multimodal input: resolve an attachment's content id to its cached
 /// bytes.
-type MediaLookupFn = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
+pub type MediaLookupFn = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
+
+/// The chat backend `config` names, with `api_key` and `media_lookup`
+/// attached when given. For the local llama-server the model id is the
+/// one the server reports, when it answers.
+pub async fn build_backend(
+    config: &AgentConfig,
+    api_key: Option<String>,
+    media_lookup: Option<std::sync::Arc<MediaLookupFn>>,
+) -> Box<dyn Backend> {
+    match config.backend {
+        BackendKind::Anthropic => {
+            let mut claude = Anthropic::from_config(config);
+            if let Some(lookup) = media_lookup {
+                claude = claude.with_media_lookup(move |cid: &str| lookup(cid));
+            }
+            if let Some(key) = api_key {
+                claude = claude.with_api_key(key);
+            }
+            Box::new(claude)
+        }
+        _ => {
+            let mut backend = OpenAiCompatible::from_config(config);
+            if let Some(lookup) = media_lookup {
+                backend = backend.with_media_lookup(move |cid: &str| lookup(cid));
+            }
+            if let Some(key) = api_key {
+                backend = backend.with_api_key(key);
+            }
+            // llama-server identifies models by their full GGUF path.
+            if config.backend == BackendKind::LlamaCpp {
+                backend.discover_model().await;
+            }
+            Box::new(backend)
+        }
+    }
+}
 
 /// Default port of the local llama-server (`BackendKind::LlamaCpp`).
 pub const LLAMA_DEFAULT_PORT: u16 = 9931;
@@ -201,14 +237,10 @@ impl Clone for OpenAiCompatible {
 
 /// Longest silence tolerated from a model backend: before the first
 /// byte (prompt processing on a slow local GPU can take minutes) and
-/// between streamed chunks. `LLUNG_MODEL_IDLE_TIMEOUT_SECS` overrides
-/// the 300 s default.
+/// between streamed chunks. The `modelServer.idleTimeoutSecs` setting,
+/// when above zero; else 300 s.
 fn model_idle_timeout() -> std::time::Duration {
-    let secs = std::env::var("LLUNG_MODEL_IDLE_TIMEOUT_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .unwrap_or(300);
+    let secs = llung_settings::keys::MODEL_IDLE_TIMEOUT.number().filter(|s| *s > 0).unwrap_or(300);
     std::time::Duration::from_secs(secs)
 }
 
@@ -408,10 +440,7 @@ impl OpenAiCompatible {
     /// that compresses history for llamacpp agents, so the main model's
     /// slot stays free for the actual turn.
     pub fn smolvlm(port: u16) -> Self {
-        let model = std::env::var("LLUNG_SMOLVLM_MODEL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| SMOLVLM_FALLBACK_MODEL.into());
+        let model = llung_settings::keys::SMOLVLM_MODEL.text().unwrap_or_else(|| SMOLVLM_FALLBACK_MODEL.into());
         Self::new(format!("http://localhost:{port}/v1"), model)
     }
 
@@ -492,10 +521,7 @@ impl OpenAiCompatible {
     /// with `with_api_key`, so the key never sits in `AgentConfig`
     /// (which is Debug-printed).
     pub fn ollama(model: impl Into<String>, thinking: Option<ThinkingLevel>) -> Self {
-        let base = std::env::var("LLUNG_OLLAMA_BASE_URL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://ollama.com/v1".into());
+        let base = llung_settings::keys::OLLAMA_BASE_URL.text().unwrap_or_else(|| "https://ollama.com/v1".into());
         let mut backend = Self::new(base, model);
         backend.thinking = thinking;
         backend
@@ -505,20 +531,17 @@ impl OpenAiCompatible {
     /// `kimi`, but a different host (api.kimi.com/coding/v1) and model
     /// namespace. Keys from the coding plan are NOT accepted by
     /// api.moonshot.ai — that's the 401 "Invalid Authentication" this
-    /// variant exists to avoid. Base URL overridable with
-    /// `LLUNG_KIMI_CODING_BASE_URL`.
+    /// variant exists to avoid. Base URL: the
+    /// `backends.kimi-coding.baseUrl` setting.
     pub fn kimi_coding(model: impl Into<String>, thinking: Option<ThinkingLevel>) -> Self {
-        let base = std::env::var("LLUNG_KIMI_CODING_BASE_URL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://api.kimi.com/coding/v1".into());
+        let base = llung_settings::keys::KIMI_CODING_BASE_URL.text().unwrap_or_else(|| "https://api.kimi.com/coding/v1".into());
         let mut backend = Self::new(base, model);
         backend.thinking = thinking;
         backend
     }
 
-    /// Qwen models over the OpenAI-compatible MaaS endpoint. Base URL
-    /// overridable with `LLUNG_QWEN_BASE_URL`; the API key is loaded by
+    /// Qwen models over the OpenAI-compatible MaaS endpoint. Base URL:
+    /// the `backends.qwen.baseUrl` setting; the API key is loaded by
     /// the caller via `llung_core::secrets::load_api_key("qwen")` and
     /// attached with `with_api_key` (never stored in `AgentConfig`).
     ///
@@ -527,15 +550,12 @@ impl OpenAiCompatible {
     /// param this client sends for Kimi, so a `thinking=` spawn term is
     /// ignored for Qwen (the model answers in its default mode).
     pub fn qwen(model: impl Into<String>) -> Self {
-        let base = std::env::var("LLUNG_QWEN_BASE_URL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| QWEN_BASE_URL.into());
+        let base = llung_settings::keys::QWEN_BASE_URL.text().unwrap_or_else(|| QWEN_BASE_URL.into());
         Self::new(base, model)
     }
 
     /// Deepseek models over the OpenAI-compatible api.deepseek.com
-    /// endpoint. Base URL overridable with `LLUNG_DEEPSEEK_BASE_URL`;
+    /// endpoint. Base URL: the `backends.deepseek.baseUrl` setting;
     /// the API key is loaded by the caller via
     /// `llung_core::secrets::load_api_key("deepseek")` and attached with
     /// `with_api_key` (never stored in `AgentConfig`).
@@ -544,15 +564,12 @@ impl OpenAiCompatible {
     /// default and Deepseek's API has no budget-token `thinking` param,
     /// so a `thinking=` spawn term is ignored (like Qwen).
     pub fn deepseek(model: impl Into<String>) -> Self {
-        let base = std::env::var("LLUNG_DEEPSEEK_BASE_URL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEEPSEEK_BASE_URL.into());
+        let base = llung_settings::keys::DEEPSEEK_BASE_URL.text().unwrap_or_else(|| DEEPSEEK_BASE_URL.into());
         Self::new(base, model)
     }
 
     /// NVIDIA NIM models over the OpenAI-compatible integrate.api.nvidia.com
-    /// endpoint. Base URL overridable with `LLUNG_NVIDIA_BASE_URL`; the
+    /// endpoint. Base URL: the `backends.nvidia.baseUrl` setting; the
     /// API key is loaded by the caller via
     /// `llung_core::secrets::load_api_key("nvidia")` and attached with
     /// `with_api_key` (never stored in `AgentConfig`).
@@ -561,10 +578,7 @@ impl OpenAiCompatible {
     /// budget-token `thinking` param, so a `thinking=` spawn term is
     /// ignored (like Qwen and Deepseek).
     pub fn nvidia(model: impl Into<String>) -> Self {
-        let base = std::env::var("LLUNG_NVIDIA_BASE_URL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| NVIDIA_BASE_URL.into());
+        let base = llung_settings::keys::NVIDIA_BASE_URL.text().unwrap_or_else(|| NVIDIA_BASE_URL.into());
         Self::new(base, model)
     }
 

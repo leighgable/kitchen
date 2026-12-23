@@ -2,7 +2,7 @@
 //! spawn/resume/stop/status and the grant channels.
 
 use crate::commands::SPAWN_USAGE;
-use crate::spawn::{stored_spawn, SpawnSpec};
+use crate::spawn::{same_terms, stored_spawn, SpawnChoice, SpawnSpec};
 use crate::{ClientCore, local};
 use llung_core::storage::db::Database;
 use tokio::sync::mpsc;
@@ -23,90 +23,32 @@ impl ClientCore {
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::PeerRecord;
         use agent::AgentLoopContext;
-        use agent::interface::OpenAiCompatible;
         use agent_api::config::AgentConfig;
         use libp2p::gossipsub::IdentTopic;
         use llung_core::app::LlungApp;
         use llung_core::config::CoreConfig;
         use llung_core::network::NetworkCommand;
 
-        // A name collision leaves two agent loops answering
-        // the same @mention (e.g. one with a dead backend,
-        // one healthy) — confusing at best. Require a fresh
-        // name per spawn.
-        if self.agent_cmd_txs.contains_key(&name) {
-            self.notice(
-                format!("Agent '{name}' already exists. Pick another name (or restart to respawn).")
-            );
-            return Ok(());
-        }
-
-        // Optional terms after the name, e.g.
-        // `/agent spawn helper backend=lemonade` or
-        // `/agent spawn scout backend=kimi model=kimi-k2-thinking thinking=high`.
-        let mut backend_kind = agent_api::config::BackendKind::default();
-        let mut model: Option<String> = None;
-        let mut thinking: Option<agent_api::config::ThinkingLevel> = None;
-        let mut wake_on_run_end: Option<bool> = None;
-        for term in terms.iter().map(String::as_str) {
-            if let Some(value) = term.strip_prefix("wake=") {
-                match value {
-                    "on" | "true" | "1" => wake_on_run_end = Some(true),
-                    "off" | "false" | "0" => wake_on_run_end = Some(false),
-                    _ => {
-                        self.notice(format!(
-                            "Unknown wake value '{value}'. Try: wake=on | wake=off"
-                        ));
-                        return Ok(());
-                    }
-                }
-            } else if let Some(value) = term.strip_prefix("backend=") {
-                match agent_api::config::BackendKind::parse(value) {
-                    Some(kind) => backend_kind = kind,
-                    None => {
-                        self.notice(
-                format!("Unknown backend '{value}'. Try: llamacpp, lemonade, kimi, kimi-coding, anthropic, qwen")
-            );
-                        return Ok(());
-                    }
-                }
-            } else if let Some(value) = term.strip_prefix("model=") {
-                model = Some(value.to_string());
-            } else if let Some(value) = term.strip_prefix("thinking=") {
-                match agent_api::config::ThinkingLevel::parse(value) {
-                    Some(level) => thinking = Some(level),
-                    None => {
-                        self.notice(
-                format!("Unknown thinking level '{value}'. Try: low, medium, high")
-            );
-                        return Ok(());
-                    }
-                }
-            } else {
-                self.notice(
-                format!("Unknown term '{term}'. {SPAWN_USAGE}")
-            );
+        let choice = match SpawnChoice::parse(&terms) {
+            Ok(choice) => choice,
+            Err(problem) => {
+                self.notice(problem);
                 return Ok(());
             }
+        };
+        // A running agent keeps its loop and moves to the chosen
+        // backend in place.
+        if self.agent_cmd_txs.contains_key(&name) {
+            self.move_agent_backend(db, &name, choice, terms).await;
+            return Ok(());
         }
+        let SpawnChoice { backend_kind, model, thinking, wake_on_run_end } = choice;
 
         // Cloud backends need an API key BEFORE we
         // provision anything — resolving it late would
         // leave an orphan Being in the DB.
-        let api_key = match backend_kind.key_provider() {
-            Some(provider) => match llung_core::secrets::load_api_key(provider).await {
-                Ok(key) => Some(key),
-                Err(e) => {
-                    self.notice(
-                format!(
-                            "{backend_kind:?} backend needs an API key: {e} \
-                             (`/key set {provider}`)"
-                        )
-            );
-                    return Ok(());
-                }
-            },
-            None => None,
+        let Ok(api_key) = self.backend_api_key(backend_kind).await else {
+            return Ok(());
         };
 
         // Provision in DB: new Being + new Machine — or, for a name
@@ -125,7 +67,7 @@ impl ClientCore {
             CoreConfig {
                 db_path: self.config.db_path.clone(),
                 chat_topic: home_topic.clone(),
-                relays: CoreConfig::relays_from_env(),
+                relays: CoreConfig::configured_relays(),
             },
             agent_id.machine,
             agent_id.being.clone(),
@@ -185,39 +127,17 @@ impl ClientCore {
         // chat carries — the agent's own published plots
         // included. A dedicated connection: rusqlite
         // `Connection` is Send but not Sync.
-        let media_lookup = {
+        let media_lookup: std::sync::Arc<agent::interface::MediaLookupFn> = {
             let media_db = Database::open(
                 self.config.db_path.to_str().ok_or("non-UTF8 db path")?,
             )?;
             let media_db = std::sync::Arc::new(std::sync::Mutex::new(media_db));
-            move |cid: &str| media_db.lock().ok()?.get_avatar_cache(cid).ok().flatten()
+            std::sync::Arc::new(move |cid: &str| media_db.lock().ok()?.get_avatar_cache(cid).ok().flatten())
         };
         // The agent's chat model. History compression is configured
         // separately (`/compact`); there is no implicit compressor model.
-        let backend: Box<dyn agent::interface::Backend> = match agent_config.backend {
-            agent_api::config::BackendKind::Anthropic => {
-                let mut claude = agent::interface::Anthropic::from_config(&agent_config)
-                    .with_media_lookup(media_lookup);
-                if let Some(key) = api_key {
-                    claude = claude.with_api_key(key);
-                }
-                Box::new(claude)
-            }
-            _ => {
-                let mut backend = OpenAiCompatible::from_config(&agent_config)
-                    .with_media_lookup(media_lookup);
-                if let Some(key) = api_key {
-                    backend = backend.with_api_key(key);
-                }
-                // llama-server identifies models by their full GGUF path;
-                // ask which it serves. Failure keeps the configured
-                // fallback; probe() reports the outage below.
-                if agent_config.backend == agent_api::config::BackendKind::LlamaCpp {
-                    backend.discover_model().await;
-                }
-                Box::new(backend)
-            }
-        };
+        let backend =
+            agent::interface::build_backend(&agent_config, api_key, Some(media_lookup.clone())).await;
 
         // Warn early when the model server isn't there —
         // otherwise the agent simply never answers and it
@@ -235,29 +155,62 @@ impl ClientCore {
             }
         };
 
-        // History compression: rules-only by default (no implicit model).
-        // `/compact backend=… model=…` sets a model-backed compressor,
-        // persisted per agent; a durable memo (dedicated DB handle) makes
-        // restarts re-pay only the new right spine of the summary tree.
+        // History compression: rules-only unless the agent's `/compact`
+        // choice (persisted per agent) names a model. A durable memo
+        // (dedicated DB handle) makes restarts re-pay only the new right
+        // spine of the summary tree.
         let profile = agent_api::config::ModelProfile::for_backend(agent_config.backend);
         let memo_store = {
             let mdb = Database::open(self.config.db_path.to_str().ok_or("non-UTF8 db path")?)?;
             std::sync::Arc::new(std::sync::Mutex::new(mdb))
         };
-        let mut comp_cfg = agent_api::CompressorConfig::from_db(
-            db.compressor_config_load(&agent_id.being.being_id)?,
-        );
-        // LLUNG_COMPRESSOR=rules forces truncation regardless of the
-        // persisted choice (an explicit escape hatch).
-        if std::env::var("LLUNG_COMPRESSOR").is_ok_and(|v| v.eq_ignore_ascii_case("rules")) {
+        // An agent without a `/compact` choice of its own starts with
+        // the `compact.defaults.*` settings, which then become its
+        // choice.
+        let stored_choice = db.compressor_config_load(&agent_id.being.being_id)?;
+        let from_defaults = stored_choice.is_none();
+        let mut comp_cfg = match stored_choice {
+            Some(row) => agent_api::CompressorConfig::from_db(Some(row)),
+            None => compact_defaults(),
+        };
+        // `compact.mode` = rules forces truncation regardless of the
+        // persisted choice.
+        let forced_rules =
+            llung_settings::keys::COMPACT_MODE.text().is_some_and(|v| v.eq_ignore_ascii_case("rules"));
+        if forced_rules {
             comp_cfg = agent_api::CompressorConfig::default();
         }
-        let compressor = agent::history::build_compressor(
-            &comp_cfg,
-            profile.context_budget,
-            Some(memo_store.clone()),
-        )
-        .await?;
+        let built =
+            agent::history::build_compressor(&comp_cfg, profile.context_budget, Some(memo_store.clone())).await;
+        let compressor = match built {
+            Ok(compressor) => {
+                if from_defaults && !comp_cfg.is_rules() {
+                    let saved = db.compressor_config_save(
+                        &agent_id.being.being_id,
+                        comp_cfg.backend.as_deref(),
+                        comp_cfg.model.as_deref(),
+                    );
+                    if let Err(e) = saved {
+                        tracing::warn!("default compressor choice not remembered: {e}");
+                    }
+                }
+                compressor
+            }
+            // A default that cannot be built must not block the spawn.
+            Err(e) if from_defaults && !forced_rules => {
+                self.notice(format!(
+                    "Default compressor {} not used ({e}); '{name}' compacts by rules — change it with /compact",
+                    comp_cfg.describe()
+                ));
+                agent::history::build_compressor(
+                    &agent_api::CompressorConfig::default(),
+                    profile.context_budget,
+                    Some(memo_store.clone()),
+                )
+                .await?
+            }
+            Err(e) => return Err(e.into()),
+        };
         let stream_tx = self.stream_tx
             .clone()
             .ok_or("streaming channel not initialized")?;
@@ -281,6 +234,8 @@ impl ClientCore {
         // Share the durable memo handle so `/compact` can rebuild the
         // compressor with the same store.
         ctx.memo_store = Some(memo_store);
+        // A backend the agent is moved to later sees images too.
+        ctx.media_lookup = Some(media_lookup);
         // Readable while the loop is busy in a turn: /status, the
         // status row.
         self.agent_status.insert(name.clone(), ctx.status_handle());
@@ -344,6 +299,121 @@ impl ClientCore {
             );
         self.update_status_line(db);
         Ok(())
+    }
+
+    /// The API key `kind` needs, `None` for a backend without one. A
+    /// key that is needed but cannot be loaded is reported as a notice
+    /// and `Err`.
+    #[cfg(not(target_os = "ios"))]
+    async fn backend_api_key(&mut self, kind: agent_api::config::BackendKind) -> Result<Option<String>, ()> {
+        let Some(provider) = kind.key_provider() else {
+            return Ok(None);
+        };
+        match llung_core::secrets::load_api_key(provider).await {
+            Ok(key) => Ok(Some(key)),
+            Err(e) => {
+                self.notice(format!("{kind:?} backend needs an API key: {e} (`/key set {provider}`)"));
+                Err(())
+            }
+        }
+    }
+
+    /// `/agent spawn` for an agent that is running: move it to the
+    /// backend `choice` names without restarting it, and remember
+    /// `terms` as its spawn. The agent keeps its identity, history,
+    /// grants, watches and queue; a turn in progress finishes on the old
+    /// backend. Everything is reported as notices.
+    #[cfg(not(target_os = "ios"))]
+    async fn move_agent_backend(&mut self, db: &Database, name: &str, choice: SpawnChoice, terms: Vec<String>) {
+        use agent_api::command::BackendChoice;
+        use agent_api::config::AgentConfig;
+
+        let stored = stored_spawn(db, name);
+        if stored.as_ref().is_some_and(|spec| same_terms(&spec.terms, &terms)) {
+            let with = if terms.is_empty() { "the built-in backend".to_string() } else { terms.join(" ") };
+            self.notice(format!(
+                "Agent '{name}' is already running with {with} — name another backend= or model= to move it"
+            ));
+            return;
+        }
+        let Some(tx) = self.agent_grant_txs.get(name).cloned() else {
+            self.notice(format!("{name}: agent loop unreachable"));
+            return;
+        };
+        let kind = choice.backend_kind;
+        let Ok(api_key) = self.backend_api_key(kind).await else {
+            return;
+        };
+        // Warn now when the new model server is not there.
+        let probe_config = AgentConfig {
+            model: choice.model.clone().unwrap_or_else(|| kind.default_model()),
+            backend: kind,
+            thinking: choice.thinking,
+            ..Default::default()
+        };
+        let probe = agent::interface::build_backend(&probe_config, api_key.clone(), None).await;
+        if let Err(e) = probe.probe().await {
+            self.notice(format!(
+                "Warning: model backend {kind:?} unreachable ({e}). '{name}' will fail until it is up — or move it again with backend=..."
+            ));
+        }
+
+        let (respond, answer) = tokio::sync::oneshot::channel();
+        let command = agent_api::AgentCommand::SetBackend {
+            choice: BackendChoice {
+                kind,
+                model: choice.model,
+                thinking: choice.thinking,
+                wake_on_run_end: choice.wake_on_run_end,
+                api_key,
+            },
+            respond,
+        };
+        if tx.send(command).await.is_err() {
+            self.notice(format!("{name}: agent loop unreachable"));
+            return;
+        }
+        // The loop answers between turns.
+        let moved = match tokio::time::timeout(std::time::Duration::from_secs(3), answer).await {
+            Ok(Ok(Ok(now))) => {
+                self.notice(format!(
+                    "Agent '{name}' now runs on {now} — same identity, history and grants"
+                ));
+                true
+            }
+            Ok(Ok(Err(e))) => {
+                self.notice(format!("✗ '{name}' stays on its current backend: {e}"));
+                false
+            }
+            Ok(Err(_)) => {
+                self.notice(format!("{name}: agent loop unreachable"));
+                false
+            }
+            Err(_) => {
+                self.notice(format!(
+                    "Agent '{name}' is in a turn: it moves to {kind:?} · {} when the turn ends (/stop {name} ends it now)",
+                    probe_config.model
+                ));
+                true
+            }
+        };
+        if !moved {
+            return;
+        }
+        // The next launch resumes it on the new backend.
+        let being_id = db
+            .agent_spawn_load_all()
+            .ok()
+            .and_then(|all| all.into_iter().find(|(n, _, _)| n == name).map(|(_, being, _)| being));
+        let spec = SpawnSpec { terms, topics: stored.map(|spec| spec.topics).unwrap_or_default() };
+        let saved = match (being_id, serde_json::to_string(&spec)) {
+            (Some(being_id), Ok(json)) => db.agent_spawn_save(name, &being_id, &json).map_err(|e| e.to_string()),
+            _ => Err("no remembered spawn to update".to_string()),
+        };
+        if let Err(e) = saved {
+            tracing::warn!("agent spawn not remembered: {e}");
+        }
+        self.update_status_line(db);
     }
 
     /// Posts the notice that agents run on a desktop peer; nothing is
@@ -523,17 +593,22 @@ impl ClientCore {
         // Plan C5: `/agent spawn … --save` also writes the persistent
         // declaration (agents.toml) so an always-on host restores it.
         let save = terms.iter().any(|t| t == "--save" || t == "save");
-        let mut terms: Vec<String> = terms
+        let typed: Vec<String> = terms
             .into_iter()
             .filter(|t| t != "--save" && t != "save")
             .collect();
         let stored = stored_spawn(db, &name);
-        // Bare `/agent spawn <name>` for an agent spawned
-        // before: same backend/model/thinking as last time.
-        if terms.is_empty() {
-            if let Some(spec) = &stored {
-                terms = spec.terms.clone();
-            }
+        // What is not typed comes from the agent's last spawn, or for a
+        // new name from the `agent.defaults.*` settings.
+        let terms = crate::spawn::merged_spawn_terms(
+            &typed,
+            stored.as_ref().map(|spec| spec.terms.as_slice()),
+            &crate::spawn::SpawnDefaults::from_settings(),
+        );
+        let running = self.agent_cmd_txs.contains_key(&name);
+        if terms != typed && !terms.is_empty() && !running {
+            let from = if stored.is_some() { "as last time" } else { "from the defaults" };
+            self.notice(format!("Spawning '{name}' with {} ({from})", terms.join(" ")));
         }
         let mut topics = vec![self.current_topic.clone()];
         for t in stored.map(|s| s.topics).clone().unwrap_or_default() {
@@ -763,6 +838,8 @@ impl ClientCore {
         // Parse the config from the remaining tokens.
         let cfg = if rest.contains(&"rules") {
             agent_api::CompressorConfig::default()
+        } else if rest == ["default"] {
+            compact_defaults()
         } else {
             let mut backend = None;
             let mut model = None;
@@ -772,12 +849,14 @@ impl ClientCore {
                 } else if let Some(v) = t.strip_prefix("model=") {
                     model = Some(v.to_string());
                 } else {
-                    self.notice(format!("unknown /compact term '{t}'. Usage: /compact [agent] [backend=… model=… | rules]"));
+                    self.notice(format!("unknown /compact term '{t}'. {COMPACT_USAGE}"));
                     return;
                 }
             }
+            // A model alone goes to the default compressor backend.
+            let backend = backend.or_else(|| compact_defaults().backend);
             if backend.is_none() {
-                self.notice("usage: /compact [agent] backend=<name> [model=<id>] — or /compact [agent] rules");
+                self.notice(COMPACT_USAGE);
                 return;
             }
             agent_api::CompressorConfig { backend, model }
@@ -944,6 +1023,20 @@ impl ClientCore {
 const AGENT_ALLOW_USAGE: &str =
     "Usage: /agent allow <agent> [<being-id>|me] — without a being, lists who may drive it";
 const AGENT_DENY_USAGE: &str = "Usage: /agent deny <agent> <being-id>|me";
+const COMPACT_USAGE: &str = "Usage: /compact [agent] backend=<name> [model=<id>] | /compact [agent] default | /compact [agent] rules \
+     (default: the compact.defaults.* settings; a model alone goes to the default backend)";
+
+/// The compressor of the `compact.defaults.*` settings: rules-only
+/// when no backend is set there, or when it is `rules`.
+fn compact_defaults() -> agent_api::CompressorConfig {
+    use llung_settings::keys;
+    match keys::COMPACT_DEFAULT_BACKEND.text().filter(|b| !b.eq_ignore_ascii_case("rules")) {
+        Some(backend) => {
+            agent_api::CompressorConfig { backend: Some(backend), model: keys::COMPACT_DEFAULT_MODEL.text() }
+        }
+        None => agent_api::CompressorConfig::default(),
+    }
+}
 
 /// Plan C1: the beings allowed to drive an agent.
 ///

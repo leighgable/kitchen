@@ -79,6 +79,10 @@ pub struct AgentLoopContext {
     /// (in-process memo only). Reused when `/compact` rebuilds the
     /// compressor.
     pub memo_store: Option<std::sync::Arc<std::sync::Mutex<Database>>>,
+    /// Resolves an attachment's content id to its bytes, for a backend
+    /// built by [`AgentCommand::SetBackend`]. Set by the embedder at
+    /// spawn; `None` leaves such a backend without image input.
+    pub media_lookup: Option<std::sync::Arc<crate::interface::MediaLookupFn>>,
     /// The inbound event stream. Lives in the context (not just in
     /// [`run_agent_loop`]) so a running turn can drain messages that
     /// arrive mid-turn at safe points — "steering" (see
@@ -122,14 +126,8 @@ pub const WATCH_REQUESTS_FILE: &str = ".llung-watch-requests.jsonl";
 /// finishing (the app died mid-turn each time) are dropped on restore.
 const MAX_INBOX_ATTEMPTS: u32 = 3;
 
-fn env_secs(var: &str, default: u64) -> std::time::Duration {
-    std::time::Duration::from_secs(
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(default),
-    )
+fn setting_secs(key: &llung_settings::Key, default: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(key.number().filter(|s| *s > 0).unwrap_or(default))
 }
 
 /// Upper bound on `zoom` re-asks per turn — the model must not be able
@@ -325,6 +323,7 @@ impl AgentLoopContext {
             view_cache: Default::default(),
             compaction_job: None,
             memo_store: None,
+            media_lookup: None,
             events: mpsc::channel(1).1,
             queue: std::collections::VecDeque::new(),
             turn_inbox_ids: Vec::new(),
@@ -333,8 +332,8 @@ impl AgentLoopContext {
             watches: Vec::new(),
             next_watch_id: 1,
             status,
-            turn_timeout: env_secs("LLUNG_TURN_TIMEOUT_SECS", 2 * 3600),
-            permission_timeout: env_secs("LLUNG_PERMISSION_TIMEOUT_SECS", 15 * 60),
+            turn_timeout: setting_secs(&llung_settings::keys::TURN_TIMEOUT, 2 * 3600),
+            permission_timeout: setting_secs(&llung_settings::keys::PERMISSION_TIMEOUT, 15 * 60),
         }
     }
 
@@ -497,7 +496,7 @@ async fn run_turn(
         TurnOutcome::Stopped => Some("⏹ stopped by the operator.".to_string()),
         TurnOutcome::TimedOut => Some(format!(
             "⚠ I gave up on this turn after {} (I was {phase}). Ask again, or raise \
-             LLUNG_TURN_TIMEOUT_SECS.",
+             the agent.turnTimeoutSecs setting.",
             crate::status::human_duration(limit)
         )),
         TurnOutcome::Panicked(msg) => Some(format!("⚠ my turn crashed ({msg}); it is in the log.")),
@@ -910,9 +909,68 @@ async fn handle_agent_command(ctx: &mut AgentLoopContext, cmd: AgentCommand) {
             );
             let _ = respond.send(cfg);
         }
+        AgentCommand::SetBackend { choice, respond } => {
+            let result = set_backend(ctx, choice).await;
+            match &result {
+                Ok(now) => tracing::info!(agent = %ctx.self_name, backend = %now, "backend set"),
+                Err(e) => tracing::warn!(agent = %ctx.self_name, "backend not changed: {e}"),
+            }
+            let _ = respond.send(result);
+            sync_status(ctx);
+        }
         // No turn running (a running turn handles Stop in `run_turn`).
         AgentCommand::Stop => {}
     }
+}
+
+/// Put the agent on the backend `choice` names: the model, its profile
+/// (context size, tool-loop limits) and the tool-call format follow,
+/// and the history compressor is rebuilt from the agent's persisted
+/// choice when the context size changes. Returns the backend and model
+/// now in use; on an error the agent is left as it was.
+async fn set_backend(
+    ctx: &mut AgentLoopContext,
+    choice: agent_api::command::BackendChoice,
+) -> Result<String, String> {
+    let mut config = ctx.config.clone();
+    config.backend = choice.kind;
+    config.model = choice.model.unwrap_or_else(|| choice.kind.default_model());
+    config.thinking = choice.thinking;
+    if let Some(wake) = choice.wake_on_run_end {
+        config.wake_on_run_end = wake;
+    }
+    let profile = crate::config::ModelProfile::for_backend(config.backend);
+    let compressor = if profile.context_budget == ctx.compressor.context_budget {
+        None
+    } else {
+        let forced_rules =
+            llung_settings::keys::COMPACT_MODE.text().is_some_and(|v| v.eq_ignore_ascii_case("rules"));
+        let cfg = if forced_rules {
+            crate::history::CompressorConfig::default()
+        } else {
+            crate::history::CompressorConfig::from_db(
+                ctx.db.compressor_config_load(&ctx.self_being_id).unwrap_or(None),
+            )
+        };
+        let built = crate::history::build_compressor(&cfg, profile.context_budget, ctx.memo_store.clone())
+            .await
+            .map_err(|e| format!("the history compressor could not be rebuilt for the new context size: {e}"))?;
+        Some(built)
+    };
+    ctx.backend = crate::interface::build_backend(&config, choice.api_key, ctx.media_lookup.clone()).await;
+    if let Some(compressor) = compressor {
+        ctx.compressor = std::sync::Arc::new(compressor);
+    }
+    let now = format!("{:?} · {}", config.backend, config.model);
+    ctx.config = config;
+    ctx.profile = profile;
+    // Read again from the new model at the next turn.
+    ctx.tool_protocol = None;
+    // The cached view came from the old model's budget.
+    if let Ok(mut cache) = ctx.view_cache.lock() {
+        *cache = None;
+    }
+    Ok(now)
 }
 
 /// An inbound message that passed the gates: persisted, conversational,
@@ -4644,6 +4702,56 @@ mod tests {
         assert_eq!(ctx.queue.len(), 1);
         assert_eq!(ctx.queue[0].structured.as_ref().map(|m| m.id.clone()), Some(notice.id.clone()));
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// `SetBackend` moves a running agent to another model in place:
+    /// config, profile, compressor budget and tool protocol follow; the
+    /// agent's identity and queue stay.
+    #[tokio::test]
+    async fn set_backend_swaps_the_model_in_place() {
+        use agent_api::command::BackendChoice;
+        use crate::config::{BackendKind, ModelProfile};
+        let (mut ctx, _backend, _rx) = scripted_ctx(vec![]);
+        let being = ctx.self_being_id.clone();
+        ctx.tool_protocol = crate::tools::ToolProtocol::parse("xml");
+        assert!(ctx.tool_protocol.is_some());
+        if let Ok(mut cache) = ctx.view_cache.lock() {
+            *cache = Some(("key".into(), "view".into()));
+        }
+
+        let (respond, rx) = tokio::sync::oneshot::channel();
+        let choice = BackendChoice {
+            kind: BackendKind::Qwen,
+            model: Some("qwen3-coder-plus".into()),
+            thinking: None,
+            wake_on_run_end: Some(true),
+            api_key: Some("k".into()),
+        };
+        handle_agent_command(&mut ctx, AgentCommand::SetBackend { choice, respond }).await;
+        assert_eq!(rx.await.unwrap(), Ok("Qwen · qwen3-coder-plus".to_string()));
+        assert_eq!(ctx.config.backend, BackendKind::Qwen);
+        assert_eq!(ctx.config.model, "qwen3-coder-plus");
+        assert!(ctx.config.wake_on_run_end);
+        assert_eq!(ctx.profile, ModelProfile::for_backend(BackendKind::Qwen));
+        assert_eq!(ctx.compressor.context_budget, ctx.profile.context_budget);
+        assert!(ctx.tool_protocol.is_none(), "read again from the new model");
+        assert!(ctx.view_cache.lock().unwrap().is_none());
+        assert_eq!(ctx.self_being_id, being);
+
+        // No model named: the backend's own; the wake preference stays.
+        let (respond, rx) = tokio::sync::oneshot::channel();
+        let choice = BackendChoice {
+            kind: BackendKind::Lemonade,
+            model: None,
+            thinking: None,
+            wake_on_run_end: None,
+            api_key: None,
+        };
+        handle_agent_command(&mut ctx, AgentCommand::SetBackend { choice, respond }).await;
+        assert!(rx.await.unwrap().is_ok());
+        assert_eq!(ctx.config.model, BackendKind::Lemonade.default_model());
+        assert_eq!(ctx.profile, ModelProfile::for_backend(BackendKind::Lemonade));
+        assert!(ctx.config.wake_on_run_end);
     }
 
     /// `/compact` swaps the compressor and persists the choice; rules is

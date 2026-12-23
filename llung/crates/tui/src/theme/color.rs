@@ -16,11 +16,11 @@ pub enum ColorMode {
 
 impl ColorMode {
     /// Detect like pi-tui: truecolor when `COLORTERM` is `truecolor`/`24bit`
-    /// or `TERM` ends in `-direct`, else 256 colors. `LLUNG_COLOR_MODE`
-    /// (`truecolor` | `256`) overrides detection.
+    /// or `TERM` ends in `-direct`, else 256 colors. The `colorMode`
+    /// setting (`truecolor` | `256`) overrides detection.
     pub fn detect() -> Self {
         let var = |k: &str| std::env::var(k).unwrap_or_default().to_lowercase();
-        match var("LLUNG_COLOR_MODE").as_str() {
+        match llung_settings::keys::COLOR_MODE.text().unwrap_or_default().to_lowercase().as_str() {
             "truecolor" | "24bit" => return Self::TrueColor,
             "256" | "256color" => return Self::Ansi256,
             _ => {}

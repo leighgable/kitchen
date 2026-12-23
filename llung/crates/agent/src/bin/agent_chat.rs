@@ -29,6 +29,7 @@ const TOPIC: &str = "agent-chat";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    llung_settings::init();
     let db_path = std::env::args().nth(1).unwrap_or_else(|| "agent_chat.db".into());
     let base_url = std::env::var("LLAMA_BASE_URL")
         .unwrap_or_else(|_| "http://localhost:9931/v1".into());

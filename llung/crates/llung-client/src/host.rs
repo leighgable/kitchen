@@ -83,22 +83,24 @@ pub struct HostConfig {
     pub agents: Vec<AgentEntry>,
 }
 
-/// `<config dir>/llung/agents.toml` (next to places.json).
-/// `LLUNG_AGENTS_FILE` overrides (tests, exotic layouts);
-/// `LLUNG_CONFIG_DIR` relocates the whole config dir.
+/// The agents file: `$LLUNG_AGENTS_FILE`, else `agents.toml` in the
+/// llung config directory ([`llung_settings::config_dir`]). While no
+/// file exists there, an existing `llung/agents.toml` in the platform
+/// config directory (`~/Library/Application Support` on macOS) is used
+/// instead.
 pub fn host_config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("LLUNG_AGENTS_FILE").filter(|p| !p.to_string_lossy().is_empty())
     {
         return PathBuf::from(p);
     }
-    let base = match std::env::var_os("LLUNG_CONFIG_DIR").filter(|d| !d.to_string_lossy().is_empty())
-    {
-        Some(dir) => PathBuf::from(dir),
-        None => dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("llung"),
-    };
-    base.join("agents.toml")
+    let path = llung_settings::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("agents.toml");
+    if !path.exists() {
+        let platform = dirs::config_dir().map(|dir| dir.join("llung").join("agents.toml"));
+        if let Some(platform) = platform.filter(|p| p.is_file()) {
+            return platform;
+        }
+    }
+    path
 }
 
 impl HostConfig {

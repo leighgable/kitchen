@@ -349,6 +349,7 @@ async fn key_list_lines() -> Vec<String> {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    llung_client::local::init_settings();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if run_key_command(&args).await? {
         return Ok(());
@@ -398,7 +399,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         CoreConfig {
             db_path: db_path.clone(),
             chat_topic: topic.clone(),
-            relays: CoreConfig::relays_from_env(),
+            relays: CoreConfig::configured_relays(),
         },
         machine,
     );

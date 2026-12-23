@@ -1,7 +1,20 @@
 //! Commands a frontend sends into a running agent loop.
 
 use crate::compressor::CompressorConfig;
+use crate::config::{BackendKind, ThinkingLevel};
 use tokio::sync::oneshot;
+
+/// The model backend to run an agent on.
+pub struct BackendChoice {
+    pub kind: BackendKind,
+    /// `None`: the backend's default model.
+    pub model: Option<String>,
+    pub thinking: Option<ThinkingLevel>,
+    /// `None`: keep the agent's current wake-on-run-end preference.
+    pub wake_on_run_end: Option<bool>,
+    /// The API key of a cloud backend.
+    pub api_key: Option<String>,
+}
 
 /// Commands the UI sends into a running agent loop (`/grant`).
 pub enum AgentCommand {
@@ -29,6 +42,12 @@ pub enum AgentCommand {
     SetCompressor { config: CompressorConfig },
     /// Report the persisted compressor choice (`/compact` with no args).
     GetCompressor { respond: oneshot::Sender<CompressorConfig> },
+    /// Move the agent to another model backend (`/agent spawn` with the
+    /// name of a running agent). Its identity, history, grants, watches
+    /// and queued messages stay; turns that start afterwards use the
+    /// new backend. `respond` gets one line naming the backend and model
+    /// now in use, or why the agent stays on its current one.
+    SetBackend { choice: BackendChoice, respond: oneshot::Sender<Result<String, String>> },
     /// Abort the running turn (`/stop`). Queued messages and watches
     /// stay; tool output streamed so far stays in the chat.
     Stop,

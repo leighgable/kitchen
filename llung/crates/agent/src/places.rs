@@ -24,7 +24,7 @@
 //      LLUNG_RW_BINDS
 //      (dev shells / Nix wrappers; GUI apps on macOS and iOS never see
 //      a shell environment, so nothing may depend on these)
-//   3. the saved settings file `<config dir>/llung/places.json`
+//   3. the saved settings file `<config dir>/places.json`
 //      (machine-local on purpose: paths mean nothing on another device)
 //   4. the platform default
 //
@@ -694,17 +694,14 @@ fn existing_dir(raw: &str, base: &Path) -> Result<PathBuf, String> {
 
 // ---------------------------------------------------------------- global
 
-/// `<config dir>/llung/places.json` — the same config directory as the
-/// tui's settings.json. `None` in unit tests: tests must never read or
-/// write the operator's real settings.
+/// `places.json` in the llung config directory
+/// ([`llung_settings::config_dir`]). `None` in unit tests: tests must
+/// never read or write the operator's real settings.
 pub fn places_file() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    env("XDG_CONFIG_HOME")
-        .or_else(|| env("HOME").map(|h| h.join(".config")))
-        .map(|c| c.join("llung").join("places.json"))
+    llung_settings::config_dir().map(|dir| dir.join("places.json"))
 }
 
 fn default_runs_dir() -> PathBuf {

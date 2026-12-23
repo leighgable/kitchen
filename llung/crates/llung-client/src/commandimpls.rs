@@ -320,6 +320,58 @@ impl ClientCore {
         }
     }
 
+    /// `/settings`: list, show, save or remove a setting, reported as
+    /// notices.
+    pub fn settings_command(&mut self, command: crate::commands::SettingsCommand) {
+        use crate::commands::SettingsCommand;
+        let shown = |key: &llung_settings::Key| match key.resolved() {
+            Some((value, source)) => format!("{value}  ({})", source.label()),
+            None => "(default)".to_string(),
+        };
+        match command {
+            SettingsCommand::List => {
+                let file = llung_settings::file()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "no settings file: no config directory".into());
+                self.notice(format!("Settings ({file}):"));
+                for key in llung_settings::keys::ALL {
+                    self.notice(format!("  {:<34} {}", key.name, shown(key)));
+                }
+                if let Some(err) = llung_settings::load_error() {
+                    self.notice(format!("⚠ could not read the settings file: {err}"));
+                }
+                self.notice("  change: /settings set <key> <value> · /settings unset <key> · /settings <key> describes one");
+            }
+            SettingsCommand::Show { key } => {
+                self.notice(format!("{} = {}", key.name, shown(key)));
+                self.notice(format!("  {}", key.about));
+                if let Some(var) = key.env {
+                    self.notice(format!("  environment variable: {var} (wins over the file)"));
+                }
+            }
+            SettingsCommand::Set { key, value } => match key.save(Some(value)) {
+                Err(e) => self.notice(format!("✗ {}: {e}", key.name)),
+                Ok(()) => {
+                    let at = llung_settings::file()
+                        .map(|file| format!(" — saved to {}", file.display()))
+                        .unwrap_or_default();
+                    match key.resolved() {
+                        Some((value, llung_settings::Source::Env(var))) => self.notice(format!(
+                            "⚠ {}{at}, but {var} is set in the environment and wins: {value}",
+                            key.name
+                        )),
+                        Some((value, _)) => self.notice(format!("✓ {} = {value}{at}", key.name)),
+                        None => self.notice(format!("✓ {}{at}", key.name)),
+                    }
+                }
+            },
+            SettingsCommand::Unset { key } => match key.save(None) {
+                Err(e) => self.notice(format!("✗ {}: {e}", key.name)),
+                Ok(()) => self.notice(format!("✓ {} = {}", key.name, shown(key))),
+            },
+        }
+    }
+
     /// `/modelserver`, `/interpreters`: the runtime settings.
     pub fn runtime_show(&mut self) -> Vec<String> {
         let mut lines = vec!["Runtime (model server · interpreters):".to_string()];

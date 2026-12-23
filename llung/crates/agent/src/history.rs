@@ -688,11 +688,12 @@ pub struct ModelSummarizer {
 /// Memo entries kept before the memo is cleared (bounded memory).
 const MEMO_CAPACITY: usize = 16_384;
 
-/// Summarizer requests in flight at once (`LLUNG_COMPRESSOR_JOBS`).
+/// Summarizer requests in flight at once: the `compact.jobs` setting,
+/// when above zero; else 4.
 fn compressor_jobs() -> usize {
-    std::env::var("LLUNG_COMPRESSOR_JOBS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
+    llung_settings::keys::COMPACT_JOBS
+        .number()
+        .and_then(|n| usize::try_from(n).ok())
         .filter(|n| *n > 0)
         .unwrap_or(4)
 }

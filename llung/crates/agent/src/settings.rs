@@ -1,54 +1,49 @@
 // crates/agent/src/settings.rs
 //
 // Machine-local runtime settings: the local model server (base URL,
-// model id, tool-call format) and the directories interpreters are
-// looked up in.
+// model id, tool-call format), the evaluation timeout, the web
+// allowlists and the directories interpreters are looked up in.
 //
-// Model-server values resolve per value, first match wins:
-//
-//   1. environment: LLUNG_LLAMA_URL, LLUNG_LLAMA_MODEL,
-//      LLUNG_TOOL_PROTOCOL (read at every lookup)
-//   2. the saved file `<config dir>/llung/runtime.json`
-//   3. none: the caller applies its default
+// They are entries of the settings file (`llung_settings`) and resolve
+// as every setting does, at every lookup: environment variable, then
+// the file, then the caller's default.
 //
 // Interpreter directories have no environment form. The saved list is
 // searched before PATH, for the interpreter names only
 // (`sandbox::closure::INTERPRETERS`).
 
-use serde::{Deserialize, Serialize};
+use llung_settings::{keys, Key};
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
+use std::sync::Mutex;
 
 pub use agent_api::settings::{Change, InterpreterDir, Origin, Value, View};
 
 use crate::sandbox::closure::INTERPRETERS;
 
-const URL_VAR: &str = "LLUNG_LLAMA_URL";
-const MODEL_VAR: &str = "LLUNG_LLAMA_MODEL";
-const PROTOCOL_VAR: &str = "LLUNG_TOOL_PROTOCOL";
-const TIMEOUT_VAR: &str = "LLUNG_MAX_TIMEOUT_SECS";
-
-/// `runtime.json`: what the operator saved on this machine.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The runtime settings as the settings file holds them. Also the
+/// shape of a `runtime.json` (see [`adopt_runtime_file`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Saved {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub model_server_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub tool_protocol: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub timeout_secs: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub interpreter_dirs: Vec<PathBuf>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub fetch_allow: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub download_allow: Vec<String>,
 }
 
 impl Saved {
-    /// A missing file is the default (nothing saved).
+    /// The values in the `runtime.json` at `path`. A missing file is
+    /// the default (nothing saved).
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
@@ -57,15 +52,50 @@ impl Saved {
         }
     }
 
-    /// Atomic write (temp file + rename).
-    pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    /// What the settings file holds now.
+    fn current() -> Self {
+        Self {
+            model_server_url: keys::MODEL_SERVER_URL.saved_text(),
+            model: keys::MODEL_SERVER_MODEL.saved_text(),
+            tool_protocol: keys::TOOL_PROTOCOL.saved_text(),
+            timeout_secs: keys::REPL_TIMEOUT.saved_number(),
+            interpreter_dirs: keys::INTERPRETERS
+                .saved_list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+            fetch_allow: keys::FETCH_ALLOW.saved_list().unwrap_or_default(),
+            download_allow: keys::DOWNLOAD_ALLOW.saved_list().unwrap_or_default(),
         }
-        let tmp = path.with_extension("json.tmp");
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, text + "\n").map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Each value as its settings-file entry; an unset value or an
+    /// empty list is `None`.
+    fn entries(&self) -> Vec<(&'static Key, Option<serde_json::Value>)> {
+        use serde_json::Value as Json;
+        let text = |v: &Option<String>| v.clone().map(Json::String);
+        let list = |v: &[String]| (!v.is_empty()).then(|| Json::from(v.to_vec()));
+        let dirs: Vec<String> = self.interpreter_dirs.iter().map(|d| d.display().to_string()).collect();
+        vec![
+            (&keys::MODEL_SERVER_URL, text(&self.model_server_url)),
+            (&keys::MODEL_SERVER_MODEL, text(&self.model)),
+            (&keys::TOOL_PROTOCOL, text(&self.tool_protocol)),
+            (&keys::REPL_TIMEOUT, self.timeout_secs.map(Json::from)),
+            (&keys::INTERPRETERS, list(&dirs)),
+            (&keys::FETCH_ALLOW, list(&self.fetch_allow)),
+            (&keys::DOWNLOAD_ALLOW, list(&self.download_allow)),
+        ]
+    }
+
+    /// The entries of `self` that differ from `before`'s.
+    fn changed_since(&self, before: &Self) -> Vec<(&'static str, Option<serde_json::Value>)> {
+        self.entries()
+            .into_iter()
+            .zip(before.entries())
+            .filter(|(now, was)| now.1 != was.1)
+            .map(|((key, value), _)| (key.name, value))
+            .collect()
     }
 
     /// Validate `change` and apply it. Relative interpreter paths
@@ -245,145 +275,70 @@ fn interpreter_dir(raw: &str, base: &Path) -> Result<PathBuf, String> {
     dir.canonicalize().map_err(|e| format!("{}: {e}", dir.display()))
 }
 
-/// Where a value came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Source {
-    Env(&'static str),
-    Saved,
-}
-
-/// The environment value when it is set and not blank, else the saved
-/// one.
-fn pick(var: &'static str, env: Option<String>, saved: &Option<String>) -> Option<(String, Source)> {
-    env.map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(|v| (v, Source::Env(var)))
-        .or_else(|| saved.clone().map(|v| (v, Source::Saved)))
-}
-
-// ---------------------------------------------------------------- global
-
-/// `<config dir>/llung/runtime.json`, beside `places.json`. `None` in
-/// unit tests.
-pub fn settings_file() -> Option<PathBuf> {
-    crate::places::places_file().map(|p| p.with_file_name("runtime.json"))
-}
-
-struct State {
-    saved: Saved,
-    /// Problem reading runtime.json at startup.
-    load_error: Option<String>,
-}
-
-static STATE: OnceLock<RwLock<State>> = OnceLock::new();
-
-fn state() -> &'static RwLock<State> {
-    STATE.get_or_init(|| {
-        let (saved, load_error) = match settings_file().map(|path| Saved::load(&path)) {
-            Some(Ok(saved)) => (saved, None),
-            Some(Err(e)) => (Saved::default(), Some(e)),
-            None => (Saved::default(), None),
-        };
-        RwLock::new(State { saved, load_error })
-    })
-}
-
-fn saved() -> Saved {
-    state().read().unwrap_or_else(|e| e.into_inner()).saved.clone()
-}
-
-fn env(var: &str) -> Option<String> {
-    std::env::var(var).ok()
-}
-
 /// Base URL of the local model server, when the environment or the
-/// saved settings name one.
+/// settings file name one.
 pub fn model_server_url() -> Option<String> {
-    pick(URL_VAR, env(URL_VAR), &saved().model_server_url).map(|(v, _)| v)
+    keys::MODEL_SERVER_URL.text()
 }
 
 /// Model id for the local model server, when the environment or the
-/// saved settings name one.
+/// settings file name one.
 pub fn model() -> Option<String> {
-    pick(MODEL_VAR, env(MODEL_VAR), &saved().model).map(|(v, _)| v)
+    keys::MODEL_SERVER_MODEL.text()
 }
 
-/// Tool-call format name, when the environment or the saved settings
+/// Tool-call format name, when the environment or the settings file
 /// name one.
 pub fn tool_protocol() -> Option<String> {
-    pick(PROTOCOL_VAR, env(PROTOCOL_VAR), &saved().tool_protocol).map(|(v, _)| v)
+    keys::TOOL_PROTOCOL.text()
 }
 
 /// Operator cap on one repl / gpu:torch / cad evaluation, in seconds.
 /// Read at EVERY evaluation (no restart needed); `None` = the
 /// interpreter's built-in cap (120 s repl, 900 s gpu:torch, 600 s cad).
 pub fn timeout_secs() -> Option<u64> {
-    env(TIMEOUT_VAR)
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|s| *s > 0)
-        .or(saved().timeout_secs)
+    keys::REPL_TIMEOUT.number().filter(|s| *s > 0)
 }
 
 /// Fetch allowlist (hosts suffix-matched; `*` = any public host).
-/// Environment `LLUNG_FETCH_ALLOW` (comma-separated) overrides saved.
 pub fn fetch_allow() -> Vec<String> {
-    parse_allow(&std::env::var("LLUNG_FETCH_ALLOW").unwrap_or_default())
-        .into_iter()
-        .chain(saved().fetch_allow.clone())
-        .collect()
+    parse_allow(&keys::FETCH_ALLOW.list().unwrap_or_default().join(","))
 }
 
 /// Download allowlist (hosts suffix-matched; `*` = any public host).
-/// Environment `LLUNG_DOWNLOAD_ALLOW` (comma-separated) overrides saved.
 pub fn download_allow() -> Vec<String> {
-    parse_allow(&std::env::var("LLUNG_DOWNLOAD_ALLOW").unwrap_or_default())
-        .into_iter()
-        .chain(saved().download_allow.clone())
-        .collect()
+    parse_allow(&keys::DOWNLOAD_ALLOW.list().unwrap_or_default().join(","))
 }
 
 /// Saved directories searched for interpreters before PATH.
 pub fn interpreter_dirs() -> Vec<PathBuf> {
-    saved().interpreter_dirs
+    Saved::current().interpreter_dirs
 }
 
 /// The settings as they resolve now.
 pub fn view() -> View {
-    let st = state().read().unwrap_or_else(|e| e.into_inner());
-    let value = |var: &'static str, saved: &Option<String>, fallback: String| {
-        match pick(var, env(var), saved) {
-            Some((v, Source::Env(var))) => Value { value: Some(v), origin: Origin::Env(var.into()), fallback },
-            Some((v, Source::Saved)) => Value { value: Some(v), origin: Origin::Saved, fallback },
+    let value = |key: &Key, fallback: &str| {
+        let fallback = fallback.to_string();
+        match key.resolved() {
+            Some((v, llung_settings::Source::Env(var))) => {
+                Value { value: Some(v), origin: Origin::Env(var.into()), fallback }
+            }
+            Some((v, llung_settings::Source::File)) => Value { value: Some(v), origin: Origin::Saved, fallback },
             None => Value { value: None, origin: Origin::Default, fallback },
         }
     };
     View {
-        server_url: value(URL_VAR, &st.saved.model_server_url, crate::interface::llama_base_url_from(None)),
-        model: value(MODEL_VAR, &st.saved.model, "the first model the server lists".into()),
-        tool_protocol: value(
-            PROTOCOL_VAR,
-            &st.saved.tool_protocol,
-            "from the model's chat template".into(),
-        ),
-        timeout: {
-            let saved = st.saved.timeout_secs.map(|s| s.to_string());
-            value(TIMEOUT_VAR, &saved, "per interpreter: 120s repl · 900s gpu:torch · 600s cad".into())
-        },
-        fetch_allow: {
-            let saved = (!st.saved.fetch_allow.is_empty()).then_some(st.saved.fetch_allow.join(","));
-            value("LLUNG_FETCH_ALLOW", &saved, "any public host".into())
-        },
-        download_allow: {
-            let saved = (!st.saved.download_allow.is_empty()).then_some(st.saved.download_allow.join(","));
-            value("LLUNG_DOWNLOAD_ALLOW", &saved, "any public host".into())
-        },
-        interpreter_dirs: st
-            .saved
-            .interpreter_dirs
+        server_url: value(&keys::MODEL_SERVER_URL, &crate::interface::llama_base_url_from(None)),
+        model: value(&keys::MODEL_SERVER_MODEL, "the first model the server lists"),
+        tool_protocol: value(&keys::TOOL_PROTOCOL, "from the model's chat template"),
+        timeout: value(&keys::REPL_TIMEOUT, "per interpreter: 120s repl · 900s gpu:torch · 600s cad"),
+        fetch_allow: value(&keys::FETCH_ALLOW, "any public host"),
+        download_allow: value(&keys::DOWNLOAD_ALLOW, "any public host"),
+        interpreter_dirs: interpreter_dirs()
             .iter()
             .map(|dir| InterpreterDir { path: dir.display().to_string(), missing: !dir.is_dir() })
             .collect(),
-        load_error: st.load_error.clone(),
+        load_error: llung_settings::load_error(),
     }
 }
 
@@ -396,23 +351,23 @@ fn describe_value(label: &str, value: &Value) -> String {
 }
 
 /// One line per setting with its value and source, then a warning line
-/// when runtime.json could not be read.
+/// when the settings file could not be read.
 pub fn describe() -> Vec<String> {
     let view = view();
     let mut lines = vec![
-        describe_value("model server  ", &view.server_url),
-        describe_value("model         ", &view.model),
-        describe_value("tool protocol ", &view.tool_protocol),
-        describe_value("eval timeout  ", &view.timeout),
-        describe_value("fetch allow   ", &view.fetch_allow),
-        describe_value("download allow", &view.download_allow),
+        describe_value("model server   ", &view.server_url),
+        describe_value("model          ", &view.model),
+        describe_value("tool protocol  ", &view.tool_protocol),
+        describe_value("eval timeout   ", &view.timeout),
+        describe_value("fetch allow    ", &view.fetch_allow),
+        describe_value("download allow ", &view.download_allow),
     ];
     if view.interpreter_dirs.is_empty() {
-        lines.push("interpreters  found on PATH  (default)".into());
+        lines.push("interpreters   found on PATH  (default)".into());
     }
     for dir in &view.interpreter_dirs {
         let missing = if dir.missing { "  ✗ missing" } else { "" };
-        lines.push(format!("interpreters  {}  (saved){missing}", dir.path));
+        lines.push(format!("interpreters   {}  (saved){missing}", dir.path));
     }
     if let Some(err) = &view.load_error {
         lines.push(format!("⚠ could not read the saved settings: {err}"));
@@ -432,28 +387,61 @@ pub struct Report {
 /// sessions started afterwards.
 pub fn change(change: Change) -> Result<Report, String> {
     let shadow = match &change {
-        Change::ServerUrl(Some(_)) => Some(URL_VAR),
-        Change::Model(Some(_)) => Some(MODEL_VAR),
-        Change::ToolProtocol(Some(_)) => Some(PROTOCOL_VAR),
+        Change::ServerUrl(Some(_)) => keys::MODEL_SERVER_URL.env,
+        Change::Model(Some(_)) => keys::MODEL_SERVER_MODEL.env,
+        Change::ToolProtocol(Some(_)) => keys::TOOL_PROTOCOL.env,
+        Change::Timeout(Some(_)) => keys::REPL_TIMEOUT.env,
+        Change::FetchAllow(list) if !list.is_empty() => keys::FETCH_ALLOW.env,
+        Change::DownloadAllow(list) if !list.is_empty() => keys::DOWNLOAD_ALLOW.env,
         _ => None,
     };
     let base = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
-    let mut st = state().write().unwrap_or_else(|e| e.into_inner());
-    let mut saved = st.saved.clone();
+    // One change at a time: read the file's values, apply, write back.
+    static CHANGING: Mutex<()> = Mutex::new(());
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    let before = Saved::current();
+    let mut saved = before.clone();
     let (line, mut warnings) = saved.apply(change, &base)?;
-    if let Some(var) = shadow.filter(|var| env(var).is_some_and(|v| !v.trim().is_empty())) {
+    let set_in_env = |var: &&str| std::env::var(var).is_ok_and(|v| !v.trim().is_empty());
+    if let Some(var) = shadow.filter(set_in_env) {
         warnings.push(format!("{var} is set in the environment and wins over the saved value"));
     }
     if line.is_some() {
-        if let Some(path) = settings_file() {
-            if let Err(e) = saved.save(&path) {
-                warnings.push(format!("applied for this session, but not saved: {e}"));
-            }
-        }
-        st.saved = saved;
-        st.load_error = None;
+        llung_settings::set_all(saved.changed_since(&before)).map_err(|e| format!("not saved: {e}"))?;
     }
     Ok(Report { changes: line.into_iter().collect(), warnings })
+}
+
+/// Move the values of the `runtime.json` beside the settings file into
+/// the settings file, for the entries the settings file does not hold,
+/// then rename it to `runtime.json.migrated`. Returns one line saying
+/// what happened; `None` when there is no such file to move.
+pub fn adopt_runtime_file() -> Option<String> {
+    let old = llung_settings::file()?.with_file_name("runtime.json");
+    if !old.is_file() {
+        return None;
+    }
+    let moved = (|| {
+        let legacy = Saved::load(&old)?;
+        let held = Saved::current().entries();
+        let adopt: Vec<_> = legacy
+            .entries()
+            .into_iter()
+            .zip(held)
+            .filter(|(from_old, held)| from_old.1.is_some() && held.1.is_none())
+            .map(|((key, value), _)| (key.name, value))
+            .collect();
+        let count = adopt.len();
+        llung_settings::set_all(adopt)?;
+        let kept = old.with_extension("json.migrated");
+        std::fs::rename(&old, &kept).map_err(|e| format!("{}: {e}", old.display()))?;
+        Ok::<_, String>(format!(
+            "moved {count} runtime setting(s) from {} into settings.json (old file kept as {})",
+            old.display(),
+            kept.display()
+        ))
+    })();
+    Some(moved.unwrap_or_else(|e| format!("⚠ runtime.json not moved into settings.json: {e}")))
 }
 
 #[cfg(test)]
@@ -473,15 +461,6 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("python3"), "").unwrap();
         bin
-    }
-
-    #[test]
-    fn environment_wins_over_saved_and_blank_counts_as_unset() {
-        let saved = Some("saved".to_string());
-        assert_eq!(pick("V", Some(" env ".into()), &saved), Some(("env".into(), Source::Env("V"))));
-        assert_eq!(pick("V", Some("  ".into()), &saved), Some(("saved".into(), Source::Saved)));
-        assert_eq!(pick("V", None, &saved), Some(("saved".into(), Source::Saved)));
-        assert_eq!(pick("V", None, &None), None);
     }
 
     #[test]
@@ -573,25 +552,48 @@ mod tests {
     }
 
     #[test]
-    fn the_file_round_trips_and_a_missing_file_is_the_default() {
+    fn a_runtime_file_loads_and_a_missing_one_is_the_default() {
         let root = temp_dir("file");
-        let path = root.join("nested").join("runtime.json");
+        let path = root.join("runtime.json");
         assert_eq!(Saved::load(&path).unwrap(), Saved::default());
-        let saved = Saved {
-            model_server_url: Some("http://localhost:1234/v1".into()),
-            model: None,
-            tool_protocol: Some("xml".into()),
-            timeout_secs: Some(3600),
-            interpreter_dirs: vec![PathBuf::from("/venv/bin")],
-            fetch_allow: vec!["github.com".into()],
-            download_allow: vec!["huggingface.co".into()],
-        };
-        saved.save(&path).unwrap();
-        assert_eq!(Saved::load(&path).unwrap(), saved);
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("\"model\""), "unset values are omitted");
+        std::fs::write(
+            &path,
+            r#"{"model_server_url": "http://localhost:1234/v1", "timeout_secs": 3600,
+                "interpreter_dirs": ["/venv/bin"], "fetch_allow": ["github.com"]}"#,
+        )
+        .unwrap();
+        let saved = Saved::load(&path).unwrap();
+        assert_eq!(saved.model_server_url.as_deref(), Some("http://localhost:1234/v1"));
+        assert_eq!(saved.timeout_secs, Some(3600));
+        assert_eq!(saved.interpreter_dirs, vec![PathBuf::from("/venv/bin")]);
+        assert_eq!(saved.fetch_allow, vec!["github.com".to_string()]);
 
         std::fs::write(&path, "{ not json").unwrap();
         assert!(Saved::load(&path).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_changed_values_become_settings_entries() {
+        use serde_json::json;
+        let before = Saved {
+            model_server_url: Some("http://localhost:1234/v1".into()),
+            tool_protocol: Some("xml".into()),
+            fetch_allow: vec!["github.com".into()],
+            ..Saved::default()
+        };
+        let mut after = before.clone();
+        after.tool_protocol = None;
+        after.timeout_secs = Some(90);
+        after.interpreter_dirs.push(PathBuf::from("/venv/bin"));
+        assert_eq!(
+            after.changed_since(&before),
+            vec![
+                ("modelServer.toolProtocol", None),
+                ("repl.timeoutSecs", Some(json!(90))),
+                ("interpreters", Some(json!(["/venv/bin"]))),
+            ]
+        );
+        assert!(before.changed_since(&before).is_empty());
     }
 }

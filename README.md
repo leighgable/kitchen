@@ -2,9 +2,58 @@
 
 A p2p chat app / agent harness using distributed hash tables, kademlia, and gossipsub protocols to connect peers without a server. Agents can participate in the group chats, have access to WASM sandboxes to code their own tools, which the human chat participants can also use, of course. This is inspired by pi coder (the chats are stored as trees and will be able to branch) and the deepseek agent harness architecture.
 
+### Settings
+
+Every option lives in one file, `~/.config/llung/settings.json`
+(`$XDG_CONFIG_HOME/llung` or `$LLUNG_CONFIG_DIR` when set; the same path
+on macOS, and inside the app container on iOS). In the chat:
+
+    /settings                              # every setting, its value and where it comes from
+    /settings modelServer.url              # what one setting does, and its environment variable
+    /settings set agent.maxToolSteps 12    # save a value
+    /settings unset agent.maxToolSteps     # back to the default
+
+The file can also be edited by hand; it is read again when it changes.
+A setting's environment variable (`LLUNG_…`, shown by `/settings <key>`)
+wins over the file, which keeps dev shells and Nix wrappers working.
+Values are read when they are next used; `theme`, `colorMode`, `graphics`
+and `logFile` at the next launch.
+
+Spawn defaults live there too, which makes a new experiment session one
+short command:
+
+    /settings set agent.defaults.backend anthropic
+    /settings set agent.defaults.model claude-opus-4-5
+    /settings set compact.defaults.backend llamacpp
+    /agent spawn scout           # new name: the defaults above
+    /agent spawn scout           # later: as scout's last spawn
+    /agent spawn scout thinking=high   # one option changed, the rest as last time
+    /compact scout default       # the compact.defaults.* compressor
+
+A running agent changes model without a restart: spawn its name again
+with what should change.
+
+    /agent spawn scout model=claude-sonnet-4-5    # same backend, other model
+    /agent spawn scout backend=qwen               # other backend, its default model
+
+The agent keeps its identity, history, grants, watches and queued
+messages; a turn in progress finishes on the old model first (`/stop
+scout` ends it now). The next launch resumes it on the new one.
+
+An option left out of `/agent spawn` comes from that agent's last spawn,
+or for a name not spawned before from `agent.defaults.*`. A new agent's
+history compressor starts as `compact.defaults.*`. The pickers list your
+default backend and model first.
+
+Not in the file: agent places (`/places`, saved in `places.json` beside
+it), API keys (`/key`, in the login keyring), and `LLUNG_SANDBOX`,
+`LLUNG_DATA_DIR` and `LLUNG_CONFIG_DIR`, which stay environment only. The
+relay server is a separate program configured by its own `LLUNG_RELAY_*`
+environment.
+
 ### Local model backend
 
-On linux, in the TUI you can invite agents into a chat with `/agent spawn <nickname> backend=<backend> thinking=<thinking-effort>` and then configure a secondary history compressor agent with `/compact <agent-nickname> backend=<compressor-agent-backend>`. Right now there are backends for anthropic, kimi-coding, qwen, llamacpp, lemonade, and ollama API. I would like to unify the model loading with the Mac app eventually, especially since I think they have hot swapping, which we dont, so maybe this will change.  
+On linux, in the TUI you can invite agents into a chat with `/agent spawn <nickname> backend=<backend> thinking=<thinking-effort>` and then configure a secondary history compressor agent with `/compact <agent-nickname> backend=<compressor-agent-backend>`. Right now there are backends for anthropic, kimi-coding, qwen, llamacpp, lemonade, and ollama API. I would like to unify the model loading with the Mac app eventually.  
 
 Any OpenAI-compatible local server works in place of llama-server: set
 `LLUNG_LLAMA_URL` to its base URL including `/v1` (LM Studio:
@@ -19,8 +68,8 @@ an app launched without a shell needs: `/modelserver url <url>`,
 (`reset` in place of a value removes it). `/interpreters add <path>`
 saves a Python venv (or any directory holding an interpreter) whose
 interpreters agents use ahead of the ones on `PATH`. Both are stored in
-`~/.config/llung/runtime.json`; the environment variables win over the
-saved values.
+`settings.json` (`modelServer.*`, `interpreters`); the environment
+variables win over the saved values.
 
 The server runs in llama-server router mode: next to the agent's model
 it can serve SmolVLM (`smolvlm` preset, fetched from HF on first start),

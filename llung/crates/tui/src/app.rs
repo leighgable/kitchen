@@ -28,7 +28,6 @@ use ratatui::{
     layout::Rect,
 };
 
-use crate::settings::Settings;
 use crate::theme::watch::ThemeWatcher;
 use crate::theme::{Role, Theme};
 use crate::tool_panel::ToolBlock;
@@ -38,7 +37,6 @@ pub struct ThemeStartup {
     pub theme: Theme,
     /// The selection that produced `theme` (name, pair or path).
     pub selection: String,
-    pub settings: Settings,
     /// Messages to show once the chat is up (e.g. a bad saved theme).
     pub notices: Vec<String>,
 }
@@ -83,7 +81,6 @@ pub struct App {
     /// `/theme reload` re-resolves it).
     theme_selection: String,
     theme_watch: ThemeWatcher,
-    settings: Settings,
     /// System messages queued until the chat screen exists.
     pending_notices: Vec<String>,
 
@@ -147,7 +144,6 @@ impl App {
             theme_watch: ThemeWatcher::new(theme.theme.source.as_deref()),
             theme: theme.theme,
             theme_selection: theme.selection,
-            settings: theme.settings,
             pending_notices: theme.notices,
             screen: AppScreen::Splash,
             chat_panel: ChatPanel::new(String::new()),
@@ -918,11 +914,9 @@ impl App {
                 Ok(theme) => {
                     let name = theme.name.clone();
                     self.apply_theme(theme, sel.to_string());
-                    match self.settings.set_theme(sel) {
+                    match crate::settings::save_theme(sel) {
                         Ok(()) => {
-                            let at = self
-                                .settings
-                                .path()
+                            let at = crate::settings::file()
                                 .map(|p| format!(" (saved to {})", p.display()))
                                 .unwrap_or_default();
                             self.system(format!("Theme set to '{name}'{at}"));

@@ -1096,16 +1096,12 @@ pub fn manager() -> &'static Mutex<ReplManager> {
 
 /// Idle-session reaper: how often the table is scanned.
 const REAPER_TICK: Duration = Duration::from_secs(60);
-/// Default idle TTL: 6 hours. Override with
-/// LLUNG_REPL_IDLE_TTL_SECS; 0 disables the reaper.
+/// Idle TTL when the `repl.idleTtlSecs` setting names none: 6 hours.
 const DEFAULT_IDLE_TTL_SECS: u64 = 6 * 3600;
 
+/// The `repl.idleTtlSecs` setting; 0 disables the reaper.
 fn idle_ttl() -> Duration {
-    std::env::var("LLUNG_REPL_IDLE_TTL_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(Duration::from_secs(DEFAULT_IDLE_TTL_SECS))
+    Duration::from_secs(llung_settings::keys::REPL_IDLE_TTL.number().unwrap_or(DEFAULT_IDLE_TTL_SECS))
 }
 
 /// Spawn the idle-session reaper once (first evaluation). Sessions

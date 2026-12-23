@@ -87,6 +87,7 @@ dependencies = [
  "libc",
  "libp2p",
  "llung-core",
+ "llung-settings",
  "rand 0.10.3",
  "reqwest",
  "serde",
@@ -103,6 +104,7 @@ dependencies = [
 name = "agent-api"
 version = "0.1.0"
 dependencies = [
+ "llung-settings",
  "serde",
  "serde_json",
  "tokio",
@@ -4049,6 +4051,7 @@ dependencies = [
  "futures",
  "libp2p",
  "llung-core",
+ "llung-settings",
  "rand 0.10.3",
  "rand_core 0.10.1",
  "serde",
@@ -4072,6 +4075,7 @@ dependencies = [
  "hickory-resolver",
  "image",
  "libp2p",
+ "llung-settings",
  "mime_guess",
  "rand 0.10.3",
  "rand_core 0.10.1",
@@ -4112,6 +4116,13 @@ dependencies = [
  "hayro",
  "pdf-inspector",
  "png",
+]
+
+[[package]]
+name = "llung-settings"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -7252,6 +7263,7 @@ dependencies = [
  "libp2p",
  "llung-client",
  "llung-core",
+ "llung-settings",
  "rand 0.10.3",
  "rand_core 0.10.1",
  "ratatui",

@@ -31,8 +31,6 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 const MEMORY: &str = "1024M";
 /// Most pages `pdf_view` tiles into one image (the helper's limit too).
 pub const MAX_VIEW_PAGES: usize = 4;
-/// Explicit helper binary (dev builds); otherwise `llung-pdf` on PATH.
-const BIN_ENV: &str = "LLUNG_PDF_BIN";
 
 #[derive(Debug, Deserialize)]
 struct PdfArgs {
@@ -69,9 +67,10 @@ fn check_pages(tool: &str, pages: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The helper binary: `$LLUNG_PDF_BIN`, else `llung-pdf` on PATH.
+/// The helper binary: the file the `tools.pdfBin` setting names, else
+/// `llung-pdf` on PATH.
 pub fn helper() -> Option<PathBuf> {
-    match std::env::var_os(BIN_ENV).filter(|v| !v.is_empty()) {
+    match llung_settings::keys::PDF_BIN.text() {
         Some(p) => Some(PathBuf::from(p)).filter(|p| p.is_file()),
         None => crate::sandbox::closure::which("llung-pdf"),
     }
@@ -345,7 +344,7 @@ mod tests {
         if !in_store {
             // SAFETY: test-local env; only this test reads these vars.
             unsafe {
-                std::env::set_var(BIN_ENV, &target_bin);
+                std::env::set_var("LLUNG_PDF_BIN", &target_bin);
                 std::env::set_var("LLUNG_SANDBOX", "off");
             }
         }
@@ -354,7 +353,7 @@ mod tests {
         let missing = render("hello.pdf", "2", None, 500_000, &places).await;
         if !in_store {
             unsafe {
-                std::env::remove_var(BIN_ENV);
+                std::env::remove_var("LLUNG_PDF_BIN");
                 std::env::remove_var("LLUNG_SANDBOX");
             }
         }
