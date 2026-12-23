@@ -1,7 +1,7 @@
 use crate::avatar::{decode_attachment, decode_avatar_hex, fallback_avatar, render_avatar};
 use crate::prefix_text::PrefixText;
 use crate::registration_panel::RegistrationPanel;
-use crate::{chat_panel::ChatPanel, taffy_ui::TaffyUi};
+use crate::{chat_panel::{ChatPanel, SYSTEM_SENDER}, taffy_ui::TaffyUi};
 use llung_client::branch::BranchOutcome;
 use llung_client::{ClientCore, ClientEvent, ViewDisposition};
 use llung_client::input::{FrontendAction, Sidebar};
@@ -390,7 +390,7 @@ impl App {
                     }
                     ViewDisposition::OtherBranch => {
                         self.chat_panel.push(
-                            "system".into(),
+                            SYSTEM_SENDER.into(),
                             "system".into(),
                             "new message on another branch — /branch tip for the newest".into(),
                             None,
@@ -497,7 +497,7 @@ impl App {
         self.chat_panel.clear();
         if start > 0 {
             self.chat_panel.push(
-                "system".into(),
+                SYSTEM_SENDER.into(),
                 "system".into(),
                 format!("↑ {start} earlier messages — scroll up to load"),
                 None,
@@ -517,7 +517,7 @@ impl App {
                     String::new()
                 };
                 self.chat_panel.push(
-                    "system".into(),
+                    SYSTEM_SENDER.into(),
                     "system".into(),
                     format!(
                         "⎇ on a branch{sib} — Enter forks here · \
@@ -567,7 +567,7 @@ impl App {
     fn handle_branch_command(&mut self, args: &str, db: &Database) {
         match self.core.branch_command(args, db) {
             BranchOutcome::Note(text) => {
-                self.chat_panel.push("system".into(), "system".into(), text, None, None);
+                self.chat_panel.push(SYSTEM_SENDER.into(), "system".into(), text, None, None);
             }
             BranchOutcome::Moved => self.render_topic_view(db),
         }
@@ -731,18 +731,22 @@ impl App {
             KeyCode::End => self.input.end(),
 
             // Up/Down recall input history; at the ends of the history
-            // they fall back to scrolling the chat, as before.
+            // they scroll the chat. A recalled line shows no picker
+            // until it is edited, so Up/Down keep walking the history
+            // and Enter resubmits it.
             KeyCode::Up => {
-                if !self.input.recall_older() {
-                    if self.chat_panel.at_top() && self.view_start > 0 {
-                        self.load_older(db);
-                    } else {
-                        self.chat_panel.scroll_up(1);
-                    }
+                if self.input.recall_older() {
+                    self.completion_dismissed_for = self.input.text.clone();
+                } else if self.chat_panel.at_top() && self.view_start > 0 {
+                    self.load_older(db);
+                } else {
+                    self.chat_panel.scroll_up(1);
                 }
             }
             KeyCode::Down => {
-                if !self.input.recall_newer() {
+                if self.input.recall_newer() {
+                    self.completion_dismissed_for = self.input.text.clone();
+                } else {
                     self.chat_panel.scroll_down(1);
                 }
             }
@@ -760,12 +764,10 @@ impl App {
                 } else {
                     let is_command = self.input.text.trim().starts_with('/');
                     if is_command {
-                        let cmd = std::mem::take(&mut self.input.text);
-                        self.input.submit();
+                        let cmd = self.input.submit();
                         self.handle_command(cmd.trim(), db).await?;
                     } else if !self.input.text.trim().is_empty() {
-                        let raw = std::mem::take(&mut self.input.text);
-                        self.input.submit();
+                        let raw = self.input.submit();
                         self.core.send_text(raw, db).await?;
                         self.drain_client_events(db);
                     }
@@ -849,7 +851,7 @@ impl App {
     /// Show a system message in the chat panel.
     fn system(&mut self, text: impl Into<String>) {
         self.chat_panel
-            .push("system".into(), "system".into(), text.into(), None, None);
+            .push(SYSTEM_SENDER.into(), "system".into(), text.into(), None, None);
     }
 
     /// Make `theme` active and watch its file (if any) for edits.
@@ -939,7 +941,7 @@ impl App {
     /// Surface an error in the chat panel as a system message.
     fn report_error(&mut self, context: &str, e: impl std::fmt::Display) {
         self.chat_panel.push(
-            "system".into(),
+            SYSTEM_SENDER.into(),
             "system".into(),
             format!("{context}: {e}"),
             None,
@@ -1037,7 +1039,7 @@ impl App {
 
             MessageKind::System => {
                 self.chat_panel
-                    .push("system".into(), "system".into(), msg.content.clone(), None, None);
+                    .push(SYSTEM_SENDER.into(), "system".into(), msg.content.clone(), None, None);
             }
 
             // pi-style tool panels: pending on the call, then replaced in

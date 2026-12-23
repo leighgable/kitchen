@@ -48,6 +48,29 @@ final class InputEditingTests: XCTestCase {
         }
     }
 
+    func testInputHistoryDedupesBoundsAndRestoresTheDraft() {
+        var history = InputHistory()
+        XCTAssertNil(history.older(from: ""))
+        history.record(" same ")
+        history.record("same")
+        history.record("   ")
+        XCTAssertEqual(history.count, 1)
+
+        history.record("next")
+        XCTAssertEqual(history.older(from: "draft"), "next")
+        XCTAssertTrue(history.isShowing("next"))
+        XCTAssertEqual(history.older(from: "next"), "same")
+        XCTAssertNil(history.older(from: "same"))
+        XCTAssertEqual(history.newer(), "next")
+        XCTAssertEqual(history.newer(), "draft")
+        XCTAssertNil(history.newer())
+
+        for n in 0..<(InputHistory.capacity + 20) {
+            history.record("line \(n)")
+        }
+        XCTAssertEqual(history.count, InputHistory.capacity)
+    }
+
     func testRelayPreferenceParsing() {
         XCTAssertEqual(RelayPreference.parse(" /ip4/1.2.3.4/tcp/4001 \n\n/dns4/r.example/tcp/443\n"), [
             "/ip4/1.2.3.4/tcp/4001",

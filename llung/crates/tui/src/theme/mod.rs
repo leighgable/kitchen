@@ -95,6 +95,8 @@ pub enum Role {
     MyMessage,
     PeerMessage,
     PeerName,
+    /// A system line in the chat: command output, a warning, a hint.
+    SystemMessage,
 
     AttachmentPending,
     AttachmentAudio,
@@ -165,6 +167,7 @@ impl Theme {
             Role::MyMessage => s.fg(c.user_message_text).bg(c.user_message_bg),
             Role::PeerMessage => s.fg(x.peer_message_text),
             Role::PeerName => s.fg(x.peer_name).add_modifier(Modifier::BOLD),
+            Role::SystemMessage => f(s.fg(x.system_message)),
 
             Role::AttachmentPending => s.fg(c.warning),
             Role::AttachmentAudio => s.fg(c.success),

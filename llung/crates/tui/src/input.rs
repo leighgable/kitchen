@@ -146,9 +146,10 @@ impl InputLine {
         }
     }
 
-    /// Record a submitted buffer: trimmed into the history (consecutive
-    /// duplicates collapsed, bounded), then cleared.
-    pub fn submit(&mut self) {
+    /// Take the buffer for sending: returns it as typed and leaves the
+    /// line empty. The trimmed text goes into the history (consecutive
+    /// duplicates collapsed, bounded).
+    pub fn submit(&mut self) -> String {
         let line = self.text.trim().to_string();
         if !line.is_empty() && self.history.last() != Some(&line) {
             self.history.push(line);
@@ -156,10 +157,10 @@ impl InputLine {
                 self.history.remove(0);
             }
         }
-        self.text.clear();
         self.cursor = 0;
         self.pos = None;
         self.stash.clear();
+        std::mem::take(&mut self.text)
     }
 
     #[cfg(test)]
@@ -217,6 +218,17 @@ mod tests {
         assert_eq!(i.text, "in progress");
         // Not navigating anymore.
         assert!(!i.recall_newer());
+    }
+
+    #[test]
+    fn submit_returns_the_buffer_and_records_it() {
+        let mut i = InputLine::new();
+        i.set("  /agent spawn scout ");
+        assert_eq!(i.submit(), "  /agent spawn scout ");
+        assert_eq!(i.text, "");
+        assert_eq!(i.cursor, 0);
+        assert!(i.recall_older());
+        assert_eq!(i.text, "/agent spawn scout");
     }
 
     #[test]

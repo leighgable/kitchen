@@ -179,6 +179,8 @@ pub struct LlungColors {
     pub peer_name: Color,
     /// `llung.peerMessageText`: others' messages. Default: `text`.
     pub peer_message_text: Color,
+    /// `llung.systemMessage`: system lines in the chat. Default: `muted`.
+    pub system_message: Color,
     /// OKHSL (saturation, lightness) of `llung.avatar`, applied with a
     /// per-peer hue to generated fallback avatars.
     pub avatar_sl: (f64, f64),
@@ -194,6 +196,7 @@ pub const LLUNG_VARS: &[&str] = &[
     "llung.panelBg",
     "llung.peerName",
     "llung.peerMessageText",
+    "llung.systemMessage",
     "llung.avatar",
     "llung.plotLow",
     "llung.plotHigh",
@@ -363,6 +366,7 @@ fn resolve(file: ThemeFile, mode: ColorMode, system: bool) -> Result<ResolvedThe
         panel_bg: var(&mut res, "llung.panelBg", colors.tool_pending_bg)?,
         peer_name: var(&mut res, "llung.peerName", colors.accent)?,
         peer_message_text: var(&mut res, "llung.peerMessageText", colors.text)?,
+        system_message: var(&mut res, "llung.systemMessage", colors.muted)?,
         avatar_sl,
         plot_low: match file.vars.get("llung.plotLow") {
             Some(v) => Some(res.resolve(v, "vars.llung.plotLow")?),
