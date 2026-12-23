@@ -63,10 +63,13 @@ mod imp {
         agent::tools::run_tool_locally(name, arguments).await
     }
 
-    /// One line per agent place, then a warning line when the saved
-    /// places could not be read.
+    /// One line per agent place, the file they are saved in, then a
+    /// warning line when that file could not be read.
     pub fn places_lines() -> Vec<String> {
         let mut lines = agent::places::current().describe();
+        if let Some(path) = agent::places::places_file() {
+            lines.push(format!("saved in   {}", path.display()));
+        }
         if let Some(err) = agent::places::load_error() {
             lines.push(format!("⚠ could not read the saved places: {err}"));
         }
@@ -115,6 +118,26 @@ mod imp {
     /// The runtime settings as they resolve now.
     pub fn runtime_view() -> Option<agent_api::settings::View> {
         Some(agent::settings::view())
+    }
+
+    /// The directories `/rw`, `/data` or `/interpreters` lists now, as
+    /// `(path, annotation)`. Empty for any other command.
+    pub fn listed_dirs(command: &str) -> Vec<(String, String)> {
+        let places = |list: &[agent::places::Place]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|p| (p.path.display().to_string(), p.source.label()))
+                .collect()
+        };
+        match command {
+            "/rw" => places(&agent::places::current().rw),
+            "/data" => places(&agent::places::current().data),
+            "/interpreters" => agent::settings::view()
+                .interpreter_dirs
+                .into_iter()
+                .map(|d| (d.path, if d.missing { "missing".into() } else { "saved".into() }))
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Ask the local model server which models it serves, waiting at
@@ -189,6 +212,11 @@ mod imp {
     /// `None`: this device has no runtime settings.
     pub fn runtime_view() -> Option<agent_api::settings::View> {
         None
+    }
+
+    /// Empty: this device lists no directories.
+    pub fn listed_dirs(_command: &str) -> Vec<(String, String)> {
+        Vec::new()
     }
 
     /// `None`: this device uses no local model server.

@@ -273,6 +273,9 @@ impl Places {
                 }
             ),
         ];
+        if self.rw.is_empty() {
+            lines.push("rw         (none — /rw add <dir>)".into());
+        }
         for d in &self.rw {
             lines.push(format!(
                 "rw         {}  ({}){}",
