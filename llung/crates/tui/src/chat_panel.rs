@@ -25,6 +25,9 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
+/// `sender_id` of system lines: command output, warnings, hints.
+pub const SYSTEM_SENDER: &str = "system";
+
 pub struct ChatLine {
     /// Stable identity (base58 PeerId) used to re-resolve the display
     /// name when presence arrives after the message did.
@@ -46,6 +49,13 @@ pub struct ChatLine {
     /// True until the first answer-text delta arrives: the line renders
     /// as an animated `working`/`thinking` spinner.
     pub stream_working: bool,
+}
+
+impl ChatLine {
+    /// A system line: shown without a sender name, in the system color.
+    fn is_system(&self) -> bool {
+        self.sender_id == SYSTEM_SENDER
+    }
 }
 
 /// Reasoning longer than this is collapsed to a `(thought N chars)`
@@ -171,7 +181,7 @@ impl ChatPanel {
         avatar: Option<AvatarThumbnail>,
         attachment: Option<Attachment>,
     ) {
-        let is_me = sender.trim() == self.my_name.trim();
+        let is_me = sender_id != SYSTEM_SENDER && sender.trim() == self.my_name.trim();
         self.messages.push(ChatLine {
             sender_id,
             sender,
@@ -665,13 +675,15 @@ impl ChatPanel {
             // With an avatar, the bubble is prefaced by the thumbnail
             // (drawn at render time) and the text name header is
             // omitted; without one, the name prefixes the first line.
+            // System lines carry no name.
             let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
             let left_margin = 2 + avatar_pad;
-            let header = if msg.avatar.is_some() {
+            let header = if msg.avatar.is_some() || msg.is_system() {
                 String::new()
             } else {
                 format!("{} ", msg.sender) // sender + space
             };
+            let text_role = if msg.is_system() { Role::SystemMessage } else { Role::PeerMessage };
             let header_width = header.width() as u16;
             let max_content = max_block_width.saturating_sub(left_margin + 2);
 
@@ -692,7 +704,7 @@ impl ChatPanel {
                     out.push(VisualLine {
                         text: line.to_string(),
                         x_offset: left_margin + 2,
-                        role: Role::PeerMessage,
+                        role: text_role,
                         is_gap: false,
                         msg_index: i,
                         attachment: None,
@@ -716,7 +728,7 @@ impl ChatPanel {
                     out.push(VisualLine {
                         text,
                         x_offset: left_margin,
-                        role: Role::PeerMessage,
+                        role: text_role,
                         is_gap: false,
                         msg_index: i,
                         attachment: None,
@@ -767,7 +779,13 @@ impl ChatPanel {
 
         let mut out: Vec<VisualLine> = Vec::new();
 
-        let base = if msg.is_me { Role::MyMessage } else { Role::PeerMessage };
+        let base = if msg.is_me {
+            Role::MyMessage
+        } else if msg.is_system() {
+            Role::SystemMessage
+        } else {
+            Role::PeerMessage
+        };
         let avatar_pad = msg.avatar.as_ref().map(|a| a.width() + 1).unwrap_or(0);
         let right_margin = 2u16;
         let left_margin = 2 + avatar_pad;
@@ -775,7 +793,7 @@ impl ChatPanel {
 
         // Sender header on its own line (plain path prefixes the first
         // wrapped line; blocks make that accounting not worth it).
-        if !msg.is_me && msg.avatar.is_none() {
+        if !msg.is_me && msg.avatar.is_none() && !msg.is_system() {
             out.push(VisualLine {
                 text: msg.sender.clone(),
                 x_offset: left_margin,
@@ -1442,6 +1460,31 @@ mod tests {
 
         let line = first_text_line(&mut panel);
         assert!(!line.contains("???"), "avatar should replace the name: {line}");
+    }
+
+    #[test]
+    fn system_lines_have_no_name_and_use_the_system_role() {
+        let mut panel = ChatPanel::new("system".to_string());
+        panel.push(SYSTEM_SENDER.into(), "system".into(), "places unchanged".into(), None, None);
+        panel.push(
+            SYSTEM_SENDER.into(),
+            "system".into(),
+            "## Help\n\n- `/quit` exits\n".into(),
+            None,
+            None,
+        );
+        panel.invalidate();
+        panel.rewrap(80, &crate::theme::Theme::default());
+
+        assert!(panel.cache.iter().all(|l| l.role != Role::PeerName));
+        let plain = panel.cache.iter().find(|l| l.text.contains("places unchanged")).unwrap();
+        assert_eq!(plain.text, "places unchanged");
+        assert_eq!(plain.role, Role::SystemMessage);
+        assert!(panel
+            .cache
+            .iter()
+            .any(|l| l.segments.iter().any(|(t, r)| *r == Role::SystemMessage && t.contains("exits"))));
+        assert!(panel.cache.iter().all(|l| l.role != Role::MyMessage));
     }
 
     #[test]

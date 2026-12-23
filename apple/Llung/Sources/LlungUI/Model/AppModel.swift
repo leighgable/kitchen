@@ -85,6 +85,7 @@ public final class AppModel {
     /// The draft the picker was dismissed for; it stays hidden until
     /// the draft differs.
     @ObservationIgnored private var dismissedDraft: String?
+    @ObservationIgnored private var inputHistory = InputHistory()
 
     public init() {}
 
@@ -317,7 +318,37 @@ public final class AppModel {
         completion = nil
         dismissedDraft = nil
         sentCount += 1
+        inputHistory.record(line)
         submit(line)
+    }
+
+    /// Put the previously sent line into the draft. Applies to an empty
+    /// draft or a recalled line; returns whether the draft changed.
+    @discardableResult
+    public func recallOlder() -> Bool {
+        guard draft.isEmpty || inputHistory.isShowing(draft),
+              let line = inputHistory.older(from: draft)
+        else { return false }
+        showRecalled(line)
+        return true
+    }
+
+    /// Put the next sent line into the draft, or the draft recall
+    /// started from. Applies to a recalled line; returns whether the
+    /// draft changed.
+    @discardableResult
+    public func recallNewer() -> Bool {
+        guard inputHistory.isShowing(draft), let line = inputHistory.newer() else { return false }
+        showRecalled(line)
+        return true
+    }
+
+    /// Show `line` in the input with the picker hidden until it is
+    /// edited.
+    private func showRecalled(_ line: String) {
+        dismissedDraft = line
+        completion = nil
+        draft = line
     }
 
     /// Run one line as if it were typed into the input.

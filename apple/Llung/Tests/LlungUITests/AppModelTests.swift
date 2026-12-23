@@ -162,6 +162,31 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.sentCount, 1)
     }
 
+    func testArrowsRecallSentLinesWithoutThePicker() {
+        let (model, _) = makeModel()
+        XCTAssertFalse(model.recallOlder(), "nothing sent yet")
+        for line in ["first", "/agent spawn scout backend=lemonade"] {
+            model.draft = line
+            model.send()
+        }
+
+        model.draft = "typing"
+        XCTAssertFalse(model.recallOlder(), "a draft in progress is left alone")
+        model.draft = ""
+        XCTAssertTrue(model.recallOlder())
+        XCTAssertEqual(model.draft, "/agent spawn scout backend=lemonade")
+        model.refreshCompletion()
+        XCTAssertNil(model.completion, "a recalled line shows no picker")
+        XCTAssertTrue(model.recallOlder())
+        XCTAssertEqual(model.draft, "first")
+        XCTAssertFalse(model.recallOlder(), "oldest line")
+        XCTAssertTrue(model.recallNewer())
+        XCTAssertEqual(model.draft, "/agent spawn scout backend=lemonade")
+        XCTAssertTrue(model.recallNewer())
+        XCTAssertEqual(model.draft, "")
+        XCTAssertFalse(model.recallNewer())
+    }
+
     func testJoinSkipsTheCurrentTopicAndBlankNames() {
         let (model, client) = makeModel()
         model.apply(.ready(name: "ada", peerId: "peer-ada", topic: "lab"))

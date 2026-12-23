@@ -29,8 +29,8 @@ struct InputBar: View {
                     .lineLimit(1...8)
                     .focused($focused)
                     .onSubmit(submit)
-                    .onKeyPress(.upArrow) { pickerKey { model.moveCompletion(-1) } }
-                    .onKeyPress(.downArrow) { pickerKey { model.moveCompletion(1) } }
+                    .onKeyPress(.upArrow) { arrowKey(-1) }
+                    .onKeyPress(.downArrow) { arrowKey(1) }
                     .onKeyPress(.tab) { pickerKey { model.acceptCompletion() } }
                     .onKeyPress(.escape) { pickerKey { model.dismissCompletion() } }
 
@@ -118,6 +118,18 @@ struct InputBar: View {
             model.send()
         }
         focused = true
+    }
+
+    /// Up (`-1`) or Down (`1`): moves the picker's selection while the
+    /// picker is open, else recalls a sent line; a key that does
+    /// neither is left to the text field.
+    private func arrowKey(_ delta: Int) -> KeyPress.Result {
+        if model.completion != nil {
+            model.moveCompletion(delta)
+            return .handled
+        }
+        let recalled = delta < 0 ? model.recallOlder() : model.recallNewer()
+        return recalled ? .handled : .ignored
     }
 
     /// Run `action` for a key the open picker takes; leave the key to
