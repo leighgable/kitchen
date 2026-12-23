@@ -1,7 +1,8 @@
 //! Slash-command parsing, usage strings and command output text —
 //! moved verbatim from `tui/src/app.rs`.
 
-pub const SPAWN_USAGE: &str = "Usage: /agent spawn <name> [backend=llamacpp|lemonade|kimi|kimi-coding|anthropic|qwen] [model=<id>] [thinking=low|medium|high] [--save]";
+pub const SPAWN_USAGE: &str = "Usage: /agent spawn <name> [backend=llamacpp|lemonade|ollama|kimi-coding|anthropic|qwen|deepseek|nvidia] [model=<id>] [thinking=low|medium|high] [--save] \
+     (left out: as the agent's last spawn, or for a new name the agent.defaults.* settings)";
 
 /// `/grant` subcommands, parsed for `handle_command`.
 #[derive(Debug, PartialEq)]
@@ -436,9 +437,10 @@ pub fn help_text() -> Vec<String> {
         "  /branch next|prev — switch to a sibling branch at the same fork".into(),
         "  /branch tip — return to the newest branch".into(),
         "  /tools [name] — list tools, or show one tool's description and arguments".into(),
-        "  /agent spawn <name> again (no options) — resume an earlier agent: same identity, backend, topics, watches and unanswered messages".into(),
+        "  /agent spawn <name> again — resume an earlier agent: same identity, topics, watches and unanswered messages; options left out stay as last time".into(),
+        "  /settings set agent.defaults.backend <name> (.model, .thinking) — what a new agent name spawns with when the option is left out".into(),
         "  /agent allow <agent> [<being-id>|me] — who may drive an agent (no being: list them); /agent deny <agent> <being-id>|me".into(),
-        "  /compact [agent] [backend=… model=… | rules] — history compressor (default: rules-only truncation; no args lists each agent's choice)".into(),
+        "  /compact [agent] [backend=… model=… | default | rules] — history compressor (no args lists each agent's choice; default = the compact.defaults.* settings, which new agents start with)".into(),
         "  /remote <request-id> <y|n|always> — answer a permission prompt forwarded from your host (plan C6)".into(),
         "  /remote-stop <host-machine-id> [agent] · /remote-revoke <host-machine-id> <effect> [agent] — signed remote kill switch".into(),
         "  /status — what each local agent is doing (phase, turn time, queue, watches)".into(),

@@ -3,6 +3,7 @@
 //! finder — is a pure function of `(text, cursor)` and belongs to the
 //! client; only `render_picker` (TUI) draws it.
 
+use crate::spawn::SpawnDefaults;
 use agent_api::config::BackendKind;
 
 /// Max item rows the picker shows; the list scrolls a window around
@@ -83,8 +84,8 @@ pub fn for_input_with_peers(
     let token = &text[start..end];
     file_completion(text, token, start, end)
         .or_else(|| invite_completion(text, token, start, end, peers))
-        .or_else(|| spawn_completion(text, token, start, end))
-        .or_else(|| compact_completion(text, token, start, end))
+        .or_else(|| spawn_completion(text, token, start, end, &SpawnDefaults::from_settings()))
+        .or_else(|| compact_completion(text, token, start, end, &compact_defaults()))
         .or_else(|| settings_completion(text, token, start, end))
 }
 
@@ -469,13 +470,26 @@ const THINKING: &[(&str, &str)] = &[
     ("high", "32k reasoning budget"),
 ];
 
+/// The backend and model of the `compact.defaults.*` settings.
+fn compact_defaults() -> SpawnDefaults {
+    use llung_settings::keys;
+    SpawnDefaults {
+        backend: keys::COMPACT_DEFAULT_BACKEND.text(),
+        model: keys::COMPACT_DEFAULT_MODEL.text(),
+        thinking: None,
+    }
+}
+
 /// Build the picker for a value or key list. `prefix` is the `key=`
 /// part of the token being replaced: value acceptance must reproduce
 /// it (`backend=lem` -> `backend=lemonade `), never bare `lemonade ` —
-/// the latter is a syntax error downstream.
+/// the latter is a syntax error downstream. The candidate named
+/// `default` is listed first and annotated as the default.
+#[allow(clippy::too_many_arguments)]
 fn value_picker(
     title: String,
     cands: &[(&str, &str)],
+    default: Option<&str>,
     frag: &str,
     prefix: &str,
     suffix: &str,
@@ -483,16 +497,19 @@ fn value_picker(
     start: usize,
     end: usize,
 ) -> Option<Completion> {
-    let items: Vec<Item> = cands
+    let is_default = |name: &str| default.is_some_and(|d| d.eq_ignore_ascii_case(name));
+    let mut items: Vec<Item> = cands
         .iter()
         .filter(|(name, _)| fuzzy(name, frag).is_some())
         .map(|(name, detail)| Item {
             label: name.to_string(),
-            detail: detail.to_string(),
+            detail: if is_default(name) { format!("your default · {detail}") } else { detail.to_string() },
             replace: format!("{prefix}{name}{suffix}"),
             keep_open,
         })
         .collect();
+    // Stable: the catalog order is kept behind the default.
+    items.sort_by_key(|item| !is_default(&item.label));
     (!items.is_empty()).then_some(Completion {
         replace_start: start,
         replace_end: end,
@@ -503,6 +520,22 @@ fn value_picker(
         // Enter must send the command, not add another option.
         enter_accepts: !(keep_open && frag.is_empty()),
     })
+}
+
+/// The backend named by a `backend=` token of `toks`, else the default
+/// one, else the built-in one.
+fn typed_or_default_backend(toks: &[&str], defaults: &SpawnDefaults) -> BackendKind {
+    toks.iter()
+        .find_map(|t| t.strip_prefix("backend="))
+        .or(defaults.backend.as_deref())
+        .and_then(BackendKind::parse)
+        .unwrap_or_default()
+}
+
+/// The default model, when the default backend is `kind`.
+fn default_model_on(kind: BackendKind, defaults: &SpawnDefaults) -> Option<&str> {
+    let default_kind = defaults.backend.as_deref().map_or(Some(BackendKind::default()), BackendKind::parse);
+    defaults.model.as_deref().filter(|_| default_kind == Some(kind))
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +645,13 @@ fn invite_completion(
     })
 }
 
-fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option<Completion> {
+fn spawn_completion(
+    text: &str,
+    token: &str,
+    start: usize,
+    end: usize,
+    defaults: &SpawnDefaults,
+) -> Option<Completion> {
     let toks: Vec<&str> = text.split(' ').filter(|t| !t.is_empty()).collect();
     if toks.first().copied() != Some("/agent") || toks.get(1).copied() != Some("spawn") {
         return None;
@@ -628,6 +667,7 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
         Some(("backend", frag)) => value_picker(
             "spawn · backend".into(),
             BACKENDS,
+            defaults.backend.as_deref(),
             frag,
             "backend=",
             " ",
@@ -636,17 +676,14 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
             end,
         ),
         Some(("model", frag)) => {
-            // Models depend on the backend already typed (default:
-            // llamacpp) — `/agent spawn scout backend=kimi model=` lists
-            // Kimi ids, not the local model's.
-            let kind = toks
-                .iter()
-                .find_map(|t| t.strip_prefix("backend="))
-                .and_then(BackendKind::parse)
-                .unwrap_or_default();
+            // Models depend on the backend already typed, else the
+            // default one — `/agent spawn scout backend=kimi model=`
+            // lists Kimi ids, not the local model's.
+            let kind = typed_or_default_backend(&toks, defaults);
             value_picker(
                 format!("spawn · model ({kind:?})"),
                 models_for(kind),
+                default_model_on(kind, defaults),
                 frag,
                 "model=",
                 " ",
@@ -658,6 +695,7 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
         Some(("thinking", frag)) => value_picker(
             "spawn · thinking".into(),
             THINKING,
+            defaults.thinking.as_deref(),
             frag,
             "thinking=",
             " ",
@@ -686,6 +724,7 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
             value_picker(
                 "spawn · options".into(),
                 &keys,
+                None,
                 token,
                 "",
                 "",
@@ -702,7 +741,13 @@ fn spawn_completion(text: &str, token: &str, start: usize, end: usize) -> Option
 // /compact completion: backend= / model= values and the `rules` keyword.
 // ---------------------------------------------------------------------------
 
-fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Option<Completion> {
+fn compact_completion(
+    text: &str,
+    token: &str,
+    start: usize,
+    end: usize,
+    defaults: &SpawnDefaults,
+) -> Option<Completion> {
     let toks: Vec<&str> = text.split(' ').filter(|t| !t.is_empty()).collect();
     if toks.first().copied() != Some("/compact") {
         return None;
@@ -713,10 +758,10 @@ fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Opti
     if idx < 1 {
         return None;
     }
-    // Tokens outside the one under the cursor. `rules` overrides the
-    // key=value terms downstream and nothing follows it — no picker.
+    // Tokens outside the one under the cursor. `rules` and `default`
+    // stand alone downstream and nothing follows them — no picker.
     let elsewhere = || text[..start].split(' ').chain(text[end..].split(' '));
-    if elsewhere().any(|t| t == "rules") {
+    if elsewhere().any(|t| t == "rules" || t == "default") {
         return None;
     }
     let has_keys = || elsewhere().any(|t| t.starts_with("backend=") || t.starts_with("model="));
@@ -725,6 +770,7 @@ fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Opti
         Some(("backend", frag)) => value_picker(
             "compact · backend".into(),
             BACKENDS,
+            defaults.backend.as_deref(),
             frag,
             "backend=",
             " ",
@@ -733,14 +779,11 @@ fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Opti
             end,
         ),
         Some(("model", frag)) => {
-            let kind = toks
-                .iter()
-                .find_map(|t| t.strip_prefix("backend="))
-                .and_then(BackendKind::parse)
-                .unwrap_or_default();
+            let kind = typed_or_default_backend(&toks, defaults);
             value_picker(
                 format!("compact · model ({kind:?})"),
                 models_for(kind),
+                default_model_on(kind, defaults),
                 frag,
                 "model=",
                 " ",
@@ -764,9 +807,14 @@ fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Opti
             .filter(|(key, _, _)| !elsewhere().any(|t| t.starts_with(key)))
             .map(|(key, detail, keep)| (key.to_string(), detail.to_string(), keep))
             .collect();
-            // `rules` only alongside a key-free config: mixed with
-            // backend=/model= it would silently discard them downstream.
+            // `rules` and `default` only alongside a key-free config:
+            // mixed with backend=/model= they would discard them
+            // downstream.
             if !has_keys() {
+                if let Some(backend) = &defaults.backend {
+                    let model = defaults.model.as_deref().unwrap_or("default model");
+                    cands.push(("default".into(), format!("your default · {backend}/{model}"), false));
+                }
                 cands.push(("rules".into(), "truncation only".into(), false));
             }
             let items: Vec<Item> = cands
@@ -775,7 +823,7 @@ fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Opti
                 .map(|(name, detail, keep_open)| Item {
                     label: name.clone(),
                     detail,
-                    // Keys open their value list; `rules` is terminal.
+                    // Keys open their value list; the words are terminal.
                     replace: if keep_open { name } else { format!("{name} ") },
                     keep_open,
                 })
@@ -1074,6 +1122,45 @@ mod tests {
         assert!(pick("/settings set agent.allowBlockingWaits on").is_none());
         // Nothing is saved in the test process: nothing to unset.
         assert!(pick("/settings unset ").is_none());
+    }
+
+    #[test]
+    fn the_default_backend_and_model_lead_their_lists() {
+        let defaults = SpawnDefaults {
+            backend: Some("anthropic".into()),
+            model: Some("claude-opus-4-5".into()),
+            thinking: Some("high".into()),
+        };
+        let spawn = |text: &str| {
+            let (start, end) = token_span(text, text.len());
+            spawn_completion(text, &text[start..end], start, end, &defaults).unwrap()
+        };
+        let c = spawn("/agent spawn scout backend=");
+        assert_eq!(c.items[0].label, "anthropic");
+        assert!(c.items[0].detail.starts_with("your default · "));
+        assert_eq!(c.items[1].label, "llamacpp", "the catalog order follows");
+
+        // No backend typed: the default backend's models, its default first.
+        let c = spawn("/agent spawn scout model=");
+        assert_eq!(c.title, "spawn · model (Anthropic)");
+        assert_eq!(c.items[0].label, "claude-opus-4-5");
+        // Another backend typed: its own models, nothing marked.
+        let c = spawn("/agent spawn scout backend=qwen model=");
+        assert_eq!(c.items[0].label, "qwen3-max");
+        assert!(c.items.iter().all(|i| !i.detail.starts_with("your default")));
+        assert_eq!(spawn("/agent spawn scout thinking=").items[0].label, "high");
+
+        let compact = |text: &str, defaults: &SpawnDefaults| {
+            let (start, end) = token_span(text, text.len());
+            compact_completion(text, &text[start..end], start, end, defaults)
+        };
+        let c = compact("/compact scout ", &defaults).unwrap();
+        assert_eq!(labels(&c), vec!["backend=", "model=", "default", "rules"]);
+        assert_eq!(c.items[2].detail, "your default · anthropic/claude-opus-4-5");
+        assert!(compact("/compact scout default ", &defaults).is_none());
+        // Without a default compressor backend there is no `default` word.
+        let c = compact("/compact scout ", &SpawnDefaults::default()).unwrap();
+        assert_eq!(labels(&c), vec!["backend=", "model=", "rules"]);
     }
 
     #[test]

@@ -276,28 +276,46 @@ struct KeySheet: View {
 struct SpawnSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
-    private let options = spawnOptions()
+    private let options: SpawnOptionsDto
 
     @State private var name = ""
-    @State private var backend = "llamacpp"
-    @State private var model_ = ""
-    @State private var thinking = ""
+    @State private var backend: String
+    @State private var model_: String
+    @State private var thinking: String
     @State private var save = false
+    /// The pickers changed since the form opened; only their values are
+    /// sent with the spawn.
+    @State private var changed: Set<SpawnField> = []
     @State private var keys: [KeyStatusDto] = []
     @State private var served: [String] = []
     private let workspace = places()?.workspace.path
+
+    /// The form starts on the defaults of the settings file.
+    init() {
+        let options = spawnOptions()
+        let start = InputEditing.spawnFormStart(options)
+        self.options = options
+        _backend = State(initialValue: start.backend)
+        _model_ = State(initialValue: start.model)
+        _thinking = State(initialValue: start.thinking)
+    }
 
     private var backendOption: BackendOptionDto? {
         options.backends.first { $0.name == backend }
     }
 
     /// Model ids on offer: what the local server lists for the local
-    /// backend, the catalogue otherwise.
+    /// backend, the catalogue otherwise, and the selected id when
+    /// neither has it.
     private var models: [OptionDto] {
+        var list = backendOption?.models ?? []
         if backend == "llamacpp", !served.isEmpty {
-            return served.map { OptionDto(name: $0, detail: "") }
+            list = served.map { OptionDto(name: $0, detail: "") }
         }
-        return backendOption?.models ?? []
+        if !model_.isEmpty, !list.contains(where: { $0.name == model_ }) {
+            list.append(OptionDto(name: model_, detail: ""))
+        }
+        return list
     }
 
     private var missingKey: String? {
@@ -353,7 +371,7 @@ struct SpawnSheet: View {
                 Label("A name has no spaces or = and does not start with - / # @.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             }
-            Text("A name used before resumes that agent with its identity and unanswered messages.")
+            Text("A name used before resumes that agent with its identity and unanswered messages. What you leave unchanged here stays as its last spawn; for a new name it is your default, as shown.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if let workspace {
@@ -375,7 +393,12 @@ struct SpawnSheet: View {
         }
         .padding(20)
         .macWidth(540)
-        .onChange(of: backend) { model_ = "" }
+        .onChange(of: backend) {
+            changed.insert(.backend)
+            model_ = ""
+        }
+        .onChange(of: model_) { changed.insert(.model) }
+        .onChange(of: thinking) { changed.insert(.thinking) }
         .task {
             keys = await model.keyStatus()
             served = await model.modelServerStatus()?.models ?? []
@@ -386,8 +409,18 @@ struct SpawnSheet: View {
         guard InputEditing.isAgentName(name) else { return }
         model.spawnAgent(
             name,
-            terms: InputEditing.spawnTerms(backend: backend, model: model_, thinking: thinking, save: save)
+            terms: InputEditing.spawnTerms(
+                backend: changed.contains(.backend) ? backend : "",
+                model: changed.contains(.model) ? model_ : "",
+                thinking: changed.contains(.thinking) ? thinking : "",
+                save: save
+            )
         )
         dismiss()
     }
+}
+
+/// A picker of the spawn form.
+private enum SpawnField {
+    case backend, model, thinking
 }

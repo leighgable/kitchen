@@ -235,29 +235,62 @@ impl ClientCore {
             }
         };
 
-        // History compression: rules-only by default (no implicit model).
-        // `/compact backend=… model=…` sets a model-backed compressor,
-        // persisted per agent; a durable memo (dedicated DB handle) makes
-        // restarts re-pay only the new right spine of the summary tree.
+        // History compression: rules-only unless the agent's `/compact`
+        // choice (persisted per agent) names a model. A durable memo
+        // (dedicated DB handle) makes restarts re-pay only the new right
+        // spine of the summary tree.
         let profile = agent_api::config::ModelProfile::for_backend(agent_config.backend);
         let memo_store = {
             let mdb = Database::open(self.config.db_path.to_str().ok_or("non-UTF8 db path")?)?;
             std::sync::Arc::new(std::sync::Mutex::new(mdb))
         };
-        let mut comp_cfg = agent_api::CompressorConfig::from_db(
-            db.compressor_config_load(&agent_id.being.being_id)?,
-        );
+        // An agent without a `/compact` choice of its own starts with
+        // the `compact.defaults.*` settings, which then become its
+        // choice.
+        let stored_choice = db.compressor_config_load(&agent_id.being.being_id)?;
+        let from_defaults = stored_choice.is_none();
+        let mut comp_cfg = match stored_choice {
+            Some(row) => agent_api::CompressorConfig::from_db(Some(row)),
+            None => compact_defaults(),
+        };
         // `compact.mode` = rules forces truncation regardless of the
         // persisted choice.
-        if llung_settings::keys::COMPACT_MODE.text().is_some_and(|v| v.eq_ignore_ascii_case("rules")) {
+        let forced_rules =
+            llung_settings::keys::COMPACT_MODE.text().is_some_and(|v| v.eq_ignore_ascii_case("rules"));
+        if forced_rules {
             comp_cfg = agent_api::CompressorConfig::default();
         }
-        let compressor = agent::history::build_compressor(
-            &comp_cfg,
-            profile.context_budget,
-            Some(memo_store.clone()),
-        )
-        .await?;
+        let built =
+            agent::history::build_compressor(&comp_cfg, profile.context_budget, Some(memo_store.clone())).await;
+        let compressor = match built {
+            Ok(compressor) => {
+                if from_defaults && !comp_cfg.is_rules() {
+                    let saved = db.compressor_config_save(
+                        &agent_id.being.being_id,
+                        comp_cfg.backend.as_deref(),
+                        comp_cfg.model.as_deref(),
+                    );
+                    if let Err(e) = saved {
+                        tracing::warn!("default compressor choice not remembered: {e}");
+                    }
+                }
+                compressor
+            }
+            // A default that cannot be built must not block the spawn.
+            Err(e) if from_defaults && !forced_rules => {
+                self.notice(format!(
+                    "Default compressor {} not used ({e}); '{name}' compacts by rules — change it with /compact",
+                    comp_cfg.describe()
+                ));
+                agent::history::build_compressor(
+                    &agent_api::CompressorConfig::default(),
+                    profile.context_budget,
+                    Some(memo_store.clone()),
+                )
+                .await?
+            }
+            Err(e) => return Err(e.into()),
+        };
         let stream_tx = self.stream_tx
             .clone()
             .ok_or("streaming channel not initialized")?;
@@ -523,17 +556,21 @@ impl ClientCore {
         // Plan C5: `/agent spawn … --save` also writes the persistent
         // declaration (agents.toml) so an always-on host restores it.
         let save = terms.iter().any(|t| t == "--save" || t == "save");
-        let mut terms: Vec<String> = terms
+        let typed: Vec<String> = terms
             .into_iter()
             .filter(|t| t != "--save" && t != "save")
             .collect();
         let stored = stored_spawn(db, &name);
-        // Bare `/agent spawn <name>` for an agent spawned
-        // before: same backend/model/thinking as last time.
-        if terms.is_empty() {
-            if let Some(spec) = &stored {
-                terms = spec.terms.clone();
-            }
+        // What is not typed comes from the agent's last spawn, or for a
+        // new name from the `agent.defaults.*` settings.
+        let terms = crate::spawn::merged_spawn_terms(
+            &typed,
+            stored.as_ref().map(|spec| spec.terms.as_slice()),
+            &crate::spawn::SpawnDefaults::from_settings(),
+        );
+        if terms != typed && !terms.is_empty() {
+            let from = if stored.is_some() { "as last time" } else { "from the defaults" };
+            self.notice(format!("Spawning '{name}' with {} ({from})", terms.join(" ")));
         }
         let mut topics = vec![self.current_topic.clone()];
         for t in stored.map(|s| s.topics).clone().unwrap_or_default() {
@@ -763,6 +800,8 @@ impl ClientCore {
         // Parse the config from the remaining tokens.
         let cfg = if rest.contains(&"rules") {
             agent_api::CompressorConfig::default()
+        } else if rest == ["default"] {
+            compact_defaults()
         } else {
             let mut backend = None;
             let mut model = None;
@@ -772,12 +811,14 @@ impl ClientCore {
                 } else if let Some(v) = t.strip_prefix("model=") {
                     model = Some(v.to_string());
                 } else {
-                    self.notice(format!("unknown /compact term '{t}'. Usage: /compact [agent] [backend=… model=… | rules]"));
+                    self.notice(format!("unknown /compact term '{t}'. {COMPACT_USAGE}"));
                     return;
                 }
             }
+            // A model alone goes to the default compressor backend.
+            let backend = backend.or_else(|| compact_defaults().backend);
             if backend.is_none() {
-                self.notice("usage: /compact [agent] backend=<name> [model=<id>] — or /compact [agent] rules");
+                self.notice(COMPACT_USAGE);
                 return;
             }
             agent_api::CompressorConfig { backend, model }
@@ -944,6 +985,20 @@ impl ClientCore {
 const AGENT_ALLOW_USAGE: &str =
     "Usage: /agent allow <agent> [<being-id>|me] — without a being, lists who may drive it";
 const AGENT_DENY_USAGE: &str = "Usage: /agent deny <agent> <being-id>|me";
+const COMPACT_USAGE: &str = "Usage: /compact [agent] backend=<name> [model=<id>] | /compact [agent] default | /compact [agent] rules \
+     (default: the compact.defaults.* settings; a model alone goes to the default backend)";
+
+/// The compressor of the `compact.defaults.*` settings: rules-only
+/// when no backend is set there, or when it is `rules`.
+fn compact_defaults() -> agent_api::CompressorConfig {
+    use llung_settings::keys;
+    match keys::COMPACT_DEFAULT_BACKEND.text().filter(|b| !b.eq_ignore_ascii_case("rules")) {
+        Some(backend) => {
+            agent_api::CompressorConfig { backend: Some(backend), model: keys::COMPACT_DEFAULT_MODEL.text() }
+        }
+        None => agent_api::CompressorConfig::default(),
+    }
+}
 
 /// Plan C1: the beings allowed to drive an agent.
 ///

@@ -19,6 +19,22 @@ wins over the file, which keeps dev shells and Nix wrappers working.
 Values are read when they are next used; `theme`, `colorMode`, `graphics`
 and `logFile` at the next launch.
 
+Spawn defaults live there too, which makes a new experiment session one
+short command:
+
+    /settings set agent.defaults.backend anthropic
+    /settings set agent.defaults.model claude-opus-4-5
+    /settings set compact.defaults.backend llamacpp
+    /agent spawn scout           # new name: the defaults above
+    /agent spawn scout           # later: as scout's last spawn
+    /agent spawn scout thinking=high   # one option changed, the rest as last time
+    /compact scout default       # the compact.defaults.* compressor
+
+An option left out of `/agent spawn` comes from that agent's last spawn,
+or for a name not spawned before from `agent.defaults.*`. A new agent's
+history compressor starts as `compact.defaults.*`. The pickers list your
+default backend and model first.
+
 Not in the file: agent places (`/places`, saved in `places.json` beside
 it), API keys (`/key`, in the login keyring), and `LLUNG_SANDBOX`,
 `LLUNG_DATA_DIR` and `LLUNG_CONFIG_DIR`, which stay environment only. The

@@ -185,6 +185,41 @@ pub const ALLOW_BLOCKING_WAITS: Key = Key {
     about: "on lets tool calls sleep or poll instead of using watch; default: off",
 };
 
+pub const SPAWN_DEFAULT_BACKEND: Key = Key {
+    name: "agent.defaults.backend",
+    env: None,
+    kind: Kind::Text,
+    about: "backend of /agent spawn for a name not spawned before; default: llamacpp",
+};
+
+pub const SPAWN_DEFAULT_MODEL: Key = Key {
+    name: "agent.defaults.model",
+    env: None,
+    kind: Kind::Text,
+    about: "model id of /agent spawn on the default backend; default: the backend's own",
+};
+
+pub const SPAWN_DEFAULT_THINKING: Key = Key {
+    name: "agent.defaults.thinking",
+    env: None,
+    kind: Kind::Text,
+    about: "thinking level of /agent spawn: low | medium | high; default: the backend's own",
+};
+
+pub const COMPACT_DEFAULT_BACKEND: Key = Key {
+    name: "compact.defaults.backend",
+    env: None,
+    kind: Kind::Text,
+    about: "history compressor backend for new agents and /compact default; default: rules (truncation)",
+};
+
+pub const COMPACT_DEFAULT_MODEL: Key = Key {
+    name: "compact.defaults.model",
+    env: None,
+    kind: Kind::Text,
+    about: "history compressor model id on the default backend; default: the backend's own",
+};
+
 pub const COMPACT_MODE: Key = Key {
     name: "compact.mode",
     env: Some("LLUNG_COMPRESSOR"),
@@ -277,8 +312,13 @@ pub const ALL: &[&Key] = &[
     &TURN_TIMEOUT,
     &PERMISSION_TIMEOUT,
     &ALLOW_BLOCKING_WAITS,
+    &SPAWN_DEFAULT_BACKEND,
+    &SPAWN_DEFAULT_MODEL,
+    &SPAWN_DEFAULT_THINKING,
     &COMPACT_MODE,
     &COMPACT_JOBS,
+    &COMPACT_DEFAULT_BACKEND,
+    &COMPACT_DEFAULT_MODEL,
     &REPL_TIMEOUT,
     &REPL_IDLE_TTL,
     &INTERPRETERS,

@@ -357,13 +357,24 @@ pub struct BackendOptionDto {
 pub struct SpawnOptionsDto {
     pub backends: Vec<BackendOptionDto>,
     pub thinking: Vec<OptionDto>,
+    /// The `agent.defaults.*` settings: what a spawn that leaves the
+    /// option out uses for an agent name not spawned before.
+    pub default_backend: Option<String>,
+    pub default_model: Option<String>,
+    pub default_thinking: Option<String>,
 }
 
-/// The backends, model ids and thinking levels `/agent spawn` accepts.
+/// The backends, model ids and thinking levels `/agent spawn` accepts,
+/// and the defaults of the settings file.
 #[uniffi::export]
 pub fn spawn_options() -> SpawnOptionsDto {
+    llung_client::local::init_settings();
     let option = |(name, detail): (String, String)| OptionDto { name, detail };
+    let defaults = llung_client::spawn::SpawnDefaults::from_settings();
     SpawnOptionsDto {
+        default_backend: defaults.backend,
+        default_model: defaults.model,
+        default_thinking: defaults.thinking,
         backends: llung_client::completion::spawn_backends()
             .into_iter()
             .map(|b| BackendOptionDto {

@@ -42,6 +42,27 @@ public enum InputEditing {
         return terms
     }
 
+    /// What the spawn form starts with: the default backend when the
+    /// catalogue lists it, else `llamacpp`; the default model when the
+    /// form starts on the default backend; the default thinking level
+    /// when the catalogue lists it. An empty model or thinking level
+    /// leaves the choice to the backend.
+    public static func spawnFormStart(_ options: SpawnOptionsDto) -> (backend: String, model: String, thinking: String) {
+        let builtIn = "llamacpp"
+        let named = options.defaultBackend.flatMap { wanted in
+            options.backends.first { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }?.name
+        }
+        let onDefault = options.defaultBackend == nil || named != nil
+        let thinking = options.defaultThinking.flatMap { wanted in
+            options.thinking.first { $0.name.caseInsensitiveCompare(wanted) == .orderedSame }?.name
+        }
+        return (
+            backend: named ?? builtIn,
+            model: onDefault ? (options.defaultModel ?? "") : "",
+            thinking: thinking ?? ""
+        )
+    }
+
     /// Whether the spawn form accepts `name`: not empty, no whitespace,
     /// no `=`, and not starting with `-`, `/`, `#` or `@`.
     public static func isAgentName(_ name: String) -> Bool {
