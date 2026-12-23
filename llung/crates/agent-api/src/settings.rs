@@ -10,6 +10,9 @@ pub enum Change {
     Model(Option<String>),
     /// Tool-call format taught to local models: line | xml | hermes.
     ToolProtocol(Option<String>),
+    /// Per-evaluation wall-clock cap for repl / gpu:torch / cad, in
+    /// seconds. `None` resets to the interpreter's built-in cap.
+    Timeout(Option<u64>),
     /// A venv, a `bin` directory or an interpreter binary.
     AddInterpreter(String),
     RemoveInterpreter(String),
@@ -50,6 +53,8 @@ pub struct View {
     pub server_url: Value,
     pub model: Value,
     pub tool_protocol: Value,
+    /// Per-evaluation wall-clock cap as it resolves now.
+    pub timeout: Value,
     pub interpreter_dirs: Vec<InterpreterDir>,
     /// Problem reading the saved settings file, if any.
     pub load_error: Option<String>,

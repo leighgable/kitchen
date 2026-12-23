@@ -480,17 +480,22 @@ impl OpenAiCompatible {
         }
     }
 
-    /// Moonshot Kimi: OpenAI-compatible chat completions over HTTPS.
-    /// Base URL overridable with `LLUNG_OLLAMA_BASE_URL` (e.g. the .cn
-    /// endpoint). The API key is NOT resolved here — the caller loads
-    /// it via `llung_core::secrets::load_api_key("kimi")` and attaches
-    /// it with `with_api_key`, so the key never sits in `AgentConfig`
+    /// Ollama cloud: OpenAI-compatible chat completions over HTTPS at
+    /// ollama.com/v1. The old default (`/api/chat`) was the NATIVE chat
+    /// path, not a base — the harness posted to
+    /// `/api/chat/chat/completions` and every call 404'd, silently
+    /// downgrading the HistoryCompressor to rule-based truncation.
+    /// Base URL overridable with `LLUNG_OLLAMA_BASE_URL` (e.g. a local
+    /// server: http://localhost:11434/v1). The API key is NOT resolved
+    /// here — the caller loads it via
+    /// `llung_core::secrets::load_api_key("ollama")` and attaches it
+    /// with `with_api_key`, so the key never sits in `AgentConfig`
     /// (which is Debug-printed).
     pub fn ollama(model: impl Into<String>, thinking: Option<ThinkingLevel>) -> Self {
         let base = std::env::var("LLUNG_OLLAMA_BASE_URL")
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://ollama.com/api/chat".into());
+            .unwrap_or_else(|| "https://ollama.com/v1".into());
         let mut backend = Self::new(base, model);
         backend.thinking = thinking;
         backend
@@ -1505,6 +1510,17 @@ mod tests {
             backend.preferred_tool_protocol(),
             Some(crate::tools::ToolProtocol::DeepseekDsml)
         );
+    }
+
+    #[test]
+    fn ollama_backend_targets_the_openai_compatible_base() {
+        // The cloud default must be the OpenAI-compatible base — the
+        // old /api/chat default 404'd every call (native chat path,
+        // not a base; compressor silently fell back to truncation).
+        let backend = OpenAiCompatible::ollama("gemma4:31b", None);
+        assert!(backend.base_url.ends_with("/v1"), "{}", backend.base_url);
+        assert!(!backend.base_url.contains("/api/chat"), "{}", backend.base_url);
+        assert_eq!(backend.model, "gemma4:31b");
     }
 
     #[test]

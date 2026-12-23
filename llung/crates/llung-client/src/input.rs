@@ -193,7 +193,7 @@ impl ClientCore {
                     Ok(Some(change)) => self.places_change(change),
                 }
             }
-            "/modelserver" | "/interpreters" => match parse_runtime_command(name, args) {
+            "/modelserver" | "/interpreters" | "/timeout" => match parse_runtime_command(name, args) {
                 Err(usage) => self.notice(usage),
                 Ok(None) => {
                     for line in self.runtime_show() {

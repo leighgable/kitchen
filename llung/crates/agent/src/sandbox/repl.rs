@@ -920,6 +920,33 @@ impl ReplSession {
         let _ = self.child.wait().await;
     }
 
+    /// Resident set of the whole sandbox tree, MB — what an OOM'
+    /// operator actually wants to compare. /proc walk on Linux;
+    /// unavailable elsewhere (0).
+    fn rss_mb(&self) -> u64 {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(pid) = self.child.id() else { return 0 };
+            descendants_of(pid as i32, 4)
+                .into_iter()
+                .filter_map(|p| {
+                    let status = std::fs::read_to_string(format!("/proc/{p}/status")).ok()?;
+                    let kb: u64 = status
+                        .lines()
+                        .find_map(|l| l.strip_prefix("VmRSS:")?.trim().strip_suffix(" kB"))?
+                        .trim()
+                        .parse()
+                        .ok()?;
+                    Some(kb / 1024)
+                })
+                .sum()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
+    }
+
     /// The interpreter has live processes of its own besides itself:
     /// the other live members of its process group. A child that
     /// started its own session is not counted.
@@ -1128,6 +1155,73 @@ fn ensure_idle_reaper() {
 
 
 
+/// One line per live session, for the operator (`/repls`): the
+/// `agent:session` key, interpreter RSS, idle time, and what keeps it
+/// alive (an in-flight evaluation or a detached child like a trainer).
+pub async fn sessions_lines() -> Vec<String> {
+    let mgr = manager().lock().await;
+    if mgr.sessions.is_empty() {
+        return vec!["no repl sessions".into()];
+    }
+    let now = Instant::now();
+    let mut lines: Vec<String> = mgr
+        .sessions
+        .iter()
+        .map(|(key, s)| {
+            let idle = now.duration_since(s.last_active);
+            let busy = if s.dead {
+                "dead (recreated on next call)"
+            } else if s.in_flight {
+                "evaluating"
+            } else if s.has_live_children() {
+                "idle, detached child (trainer?) — reaper exempts it"
+            } else {
+                "idle"
+            };
+            format!(
+                "{key} · {} MB rss · idle {}m · {busy}",
+                s.rss_mb(),
+                idle.as_secs() / 60,
+            )
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// Kill sessions from `/repls kill …`. `filter` is `all`, `idle` (no
+/// in-flight evaluation, no live children, not dead), or a substring
+/// matched against the `agent:session` key. Returns one line per
+/// killed session; sessions mid-evaluation are only killed by an exact
+/// key match or `all` — killing one under a running turn would corrupt
+/// that turn's sentinel protocol.
+pub async fn kill_sessions(filter: &str) -> Result<Vec<String>, String> {
+    let mut mgr = manager().lock().await;
+    let doomed: Vec<String> = mgr
+        .sessions
+        .iter()
+        .filter(|(k, s)| match filter {
+            "all" => true,
+            // The reaper's own criteria: nothing running, nothing
+            // parented to it.
+            "idle" => !s.dead && !s.in_flight && !s.has_live_children(),
+            needle => k.contains(needle),
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    if doomed.is_empty() {
+        return Ok(vec![format!("no sessions match '{filter}'")]);
+    }
+    let mut lines = Vec::new();
+    for key in doomed {
+        if let Some(mut session) = mgr.sessions.remove(&key) {
+            session.kill().await;
+            lines.push(format!("killed {key}"));
+        }
+    }
+    Ok(lines)
+}
+
 impl ReplManager {
     /// Evaluate `args.input` in the session named by `args.session`
     /// (created on first use). Dead sessions are recreated on the next
@@ -1186,10 +1280,14 @@ impl ReplManager {
             let session = ReplSession::spawn(agent, config, places).await?;
             self.sessions.insert(key.clone(), session);
         }
+        // The operator cap (/timeout, LLUNG_MAX_TIMEOUT_SECS) raises
+        // the interpreter's built-in ceiling; it is read per
+        // evaluation, so a change applies to running sessions too.
+        let cap = crate::settings::timeout_secs().unwrap_or(config.max_timeout_secs);
         let timeout = Duration::from_secs(
             args.timeout_secs
                 .unwrap_or(DEFAULT_TIMEOUT_SECS)
-                .clamp(1, config.max_timeout_secs),
+                .clamp(1, cap),
         );
         let session = self.sessions.get_mut(&key).expect("just inserted");
         // Abandoned-evaluation watchdog: if this turn is stopped (/stop,

@@ -341,6 +341,9 @@ impl ClientCore {
             Change::AddInterpreter(_) | Change::RemoveInterpreter(_) => {
                 "interpreter sessions started from now on use it; running sessions keep theirs"
             }
+            Change::Timeout(_) => {
+                "read at every evaluation, including running sessions' next call"
+            }
             _ => "agents spawned from now on use it; running agents keep theirs",
         };
         match crate::local::runtime_change(change) {

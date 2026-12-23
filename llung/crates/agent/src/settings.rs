@@ -26,6 +26,7 @@ use crate::sandbox::closure::INTERPRETERS;
 const URL_VAR: &str = "LLUNG_LLAMA_URL";
 const MODEL_VAR: &str = "LLUNG_LLAMA_MODEL";
 const PROTOCOL_VAR: &str = "LLUNG_TOOL_PROTOCOL";
+const TIMEOUT_VAR: &str = "LLUNG_MAX_TIMEOUT_SECS";
 
 /// `runtime.json`: what the operator saved on this machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +37,8 @@ pub struct Saved {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interpreter_dirs: Vec<PathBuf>,
 }
@@ -107,6 +110,17 @@ impl Saved {
                 self.tool_protocol = Some(name.clone());
                 format!("tool protocol: {name}")
             }
+            Change::Timeout(None) => {
+                self.timeout_secs = None;
+                "evaluation timeout: saved value removed".to_string()
+            }
+            Change::Timeout(Some(secs)) => {
+                if secs == 0 || secs > 7 * 24 * 3600 {
+                    return Err("timeout must be between 1 second and 7 days".into());
+                }
+                self.timeout_secs = Some(secs);
+                format!("evaluation timeout: {}", fmt_duration(secs))
+            }
             Change::AddInterpreter(raw) => {
                 let dir = interpreter_dir(&raw, base)?;
                 if !self.interpreter_dirs.contains(&dir) {
@@ -139,6 +153,18 @@ impl Saved {
             }
         };
         Ok(((*self != before).then_some(line), warnings))
+    }
+}
+
+/// `3700` -> "1h 1m"; `90` -> "1m 30s"; `45` -> "45s".
+fn fmt_duration(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    match (h, m, s) {
+        (0, 0, _) => format!("{s}s"),
+        (0, _, 0) => format!("{m}m"),
+        (0, _, _) => format!("{m}m {s}s"),
+        (_, _, 0) => format!("{h}h {m}m"),
+        _ => format!("{h}h {m}m {s}s"),
     }
 }
 
@@ -260,6 +286,16 @@ pub fn tool_protocol() -> Option<String> {
     pick(PROTOCOL_VAR, env(PROTOCOL_VAR), &saved().tool_protocol).map(|(v, _)| v)
 }
 
+/// Operator cap on one repl / gpu:torch / cad evaluation, in seconds.
+/// Read at EVERY evaluation (no restart needed); `None` = the
+/// interpreter's built-in cap (120 s repl, 900 s gpu:torch, 600 s cad).
+pub fn timeout_secs() -> Option<u64> {
+    env(TIMEOUT_VAR)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .or(saved().timeout_secs)
+}
+
 /// Saved directories searched for interpreters before PATH.
 pub fn interpreter_dirs() -> Vec<PathBuf> {
     saved().interpreter_dirs
@@ -283,6 +319,10 @@ pub fn view() -> View {
             &st.saved.tool_protocol,
             "from the model's chat template".into(),
         ),
+        timeout: {
+            let saved = st.saved.timeout_secs.map(|s| s.to_string());
+            value(TIMEOUT_VAR, &saved, "per interpreter: 120s repl · 900s gpu:torch · 600s cad".into())
+        },
         interpreter_dirs: st
             .saved
             .interpreter_dirs
@@ -309,6 +349,7 @@ pub fn describe() -> Vec<String> {
         describe_value("model server  ", &view.server_url),
         describe_value("model         ", &view.model),
         describe_value("tool protocol ", &view.tool_protocol),
+        describe_value("eval timeout  ", &view.timeout),
     ];
     if view.interpreter_dirs.is_empty() {
         lines.push("interpreters  found on PATH  (default)".into());
@@ -484,6 +525,7 @@ mod tests {
             model_server_url: Some("http://localhost:1234/v1".into()),
             model: None,
             tool_protocol: Some("xml".into()),
+            timeout_secs: Some(3600),
             interpreter_dirs: vec![PathBuf::from("/venv/bin")],
         };
         saved.save(&path).unwrap();

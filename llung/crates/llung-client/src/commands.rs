@@ -66,6 +66,7 @@ LLUNG_RO_BINDS (colon-separated) add to them.";
 pub const RUNTIME_USAGE: &str = "\
 Usage: /modelserver [url <url> | model <id> | protocol <line|xml|hermes>]   (reset in place of a value removes it)
        /interpreters [add <path> | rm <path>]
+       /timeout [<n>s|<n>m|<n>h|<n>d | <secs> | reset]   (bare /timeout shows the runtime settings)
 
 url      — base URL of the local model server for backend=llamacpp,
            including /v1 (LM Studio: http://localhost:1234/v1,
@@ -73,11 +74,49 @@ url      — base URL of the local model server for backend=llamacpp,
 model    — the model id to ask that server for; default: the first it lists
 protocol — the tool-call format taught to local models; default: read
            from the model's chat template
+timeout  — per-evaluation wall-clock cap for repl, gpu:torch and cad
+           (one call, not the whole run), raised over the built-in
+           120s / 900s / 600s. Read at every evaluation, so running
+           sessions pick it up at once; DETACHED trainer runs are not
+           bounded by it. The agent's call still passes timeout_secs —
+           the cap only raises what that argument may ask for.
 <path>   — a Python venv, a bin directory or an interpreter binary;
            interpreters there are used before the ones on PATH
 
-Saved to ~/.config/llung/runtime.json. LLUNG_LLAMA_URL, LLUNG_LLAMA_MODEL
-and LLUNG_TOOL_PROTOCOL override the saved values at launch.";
+Saved to ~/.config/llung/runtime.json. LLUNG_LLAMA_URL, LLUNG_LLAMA_MODEL,
+LLUNG_TOOL_PROTOCOL and LLUNG_MAX_TIMEOUT_SECS override the saved values
+at launch.";
+
+/// `/timeout 5m | 1h | 90 | 2d` -> seconds. Bare numbers are seconds;
+/// suffixes combine (`1h30m`). `reset` is handled by the caller.
+pub fn parse_duration(raw: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut num = String::new();
+    let mut any = false;
+    for c in raw.trim().chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let unit = match c {
+            's' | 'S' => 1,
+            'm' | 'M' => 60,
+            'h' | 'H' => 3600,
+            'd' | 'D' => 86_400,
+            _ => return None,
+        };
+        let n: u64 = num.parse().ok()?;
+        total = total.checked_add(n.checked_mul(unit)?)?;
+        num.clear();
+        any = true;
+    }
+    if !num.is_empty() {
+        // Trailing bare number: seconds.
+        total = total.checked_add(num.parse().ok()?)?;
+        any = true;
+    }
+    (any && total > 0).then_some(total)
+}
 
 /// `/modelserver`, `/interpreters`. `Ok(None)` = show.
 pub fn parse_runtime_command(
@@ -95,6 +134,17 @@ pub fn parse_runtime_command(
         "reset" => Ok(None),
         _ => Ok(Some(rest)),
     };
+    // `/timeout <duration>|reset`: no subcommand, the whole argument
+    // IS the value (there is nothing after a subcommand to split off).
+    if name == "/timeout" {
+        return match args.trim() {
+            "" => Ok(None), // bare /timeout shows the runtime settings
+            "reset" => Ok(Some(Change::Timeout(None))),
+            raw => parse_duration(raw)
+                .map(|secs| Some(Change::Timeout(Some(secs))))
+                .ok_or_else(|| format!("'{raw}' is not a duration — 5m, 1h, 90, 2d, 1h30m")),
+        };
+    }
     match (name, sub) {
         (_, "" | "list" | "show") if rest.is_empty() => Ok(None),
         ("/modelserver", "url") => Ok(Some(Change::ServerUrl(value(rest)?))),
@@ -278,6 +328,7 @@ pub fn help_text() -> Vec<String> {
         "  /places — where agents work: workspace (code), runs (writable scratch: checkpoints, plots), data (read-only)".into(),
         "  /workspace <dir>|reset · /runs <dir>|reset · /rw add|rm <dir> · /data add|rm <dir> — change them (saved; agents are told next turn)".into(),
         "  /modelserver [url <url> | model <id> | protocol <name>] — the local model server for backend=llamacpp (saved; used by agents spawned afterwards)".into(),
+        "  /timeout [5m | 1h | 90 | reset] — per-evaluation cap for repl/gpu:torch/cad, over the built-in 120s/900s/600s (saved; applies live)".into(),
         "  /interpreters [add <path> | rm <path>] — venvs or directories whose interpreters agents use ahead of PATH (saved)".into(),
         "  /attach <path> [caption] — send an image".into(),
         "  /peers · /chats · /media — toggle the sidebars".into(),
@@ -365,6 +416,21 @@ mod tests {
         assert!(parse_grant_command("").unwrap_err().contains("Usage"));
         assert!(parse_grant_command("bash").unwrap_err().contains("Usage"));
         assert!(parse_grant_command("bash forever").unwrap_err().contains("Usage"));
+    }
+
+    #[test]
+    fn timeout_command_parsing() {
+        use agent_api::settings::Change;
+        let p = parse_runtime_command;
+        assert_eq!(p("/timeout", ""), Ok(None));
+        assert_eq!(p("/timeout", "reset"), Ok(Some(Change::Timeout(None))));
+        assert_eq!(p("/timeout", "90"), Ok(Some(Change::Timeout(Some(90)))));
+        assert_eq!(p("/timeout", "5m"), Ok(Some(Change::Timeout(Some(300)))));
+        assert_eq!(p("/timeout", "1h"), Ok(Some(Change::Timeout(Some(3600)))));
+        assert_eq!(p("/timeout", "2d"), Ok(Some(Change::Timeout(Some(172_800)))));
+        assert_eq!(p("/timeout", "1h30m"), Ok(Some(Change::Timeout(Some(5400)))));
+        assert!(p("/timeout", "soon").unwrap_err().contains("not a duration"));
+        assert!(p("/timeout", "0").unwrap_err().contains("not a duration"));
     }
 
     #[test]
