@@ -9,7 +9,7 @@ use libp2p::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::identity::being::PresenceMessage;
-use crate::media::image::{validate_image_put, ImageRequest, ImageResponse, RELAY_AGENT_VERSION};
+use crate::media::image::{validate_put, ImageRequest, ImageResponse, RELAY_AGENT_VERSION};
 use crate::network::{
     behaviour::{LlungBehaviour, LlungBehaviourEvent},
     command::NetworkCommand,
@@ -524,7 +524,7 @@ impl NetworkEngine {
                 data,
             } => {
                 // Self-validate before wasting anyone's bandwidth.
-                if let Err(reason) = validate_image_put(&cid, &mime_type, &data) {
+                if let Err(reason) = validate_put(&cid, &mime_type, &data) {
                     tracing::warn!(%cid, %reason, "PublishImage rejected locally");
                     return Ok(());
                 }
@@ -951,7 +951,7 @@ impl NetworkEngine {
                         data,
                     } => {
                         let response =
-                            match validate_image_put(&cid, &mime_type, &data) {
+                            match validate_put(&cid, &mime_type, &data) {
                                 Ok(()) => {
                                     let _ = self
                                         .event_tx

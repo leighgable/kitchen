@@ -27,6 +27,14 @@ final class InputEditingTests: XCTestCase {
         )
     }
 
+    func testSaveLineNamesTheAttachmentByItsId() {
+        XCTAssertEqual(
+            InputEditing.saveLine(cid: "0123456789abcdef0123456789abcdef"),
+            "/save 0123456789abcdef"
+        )
+        XCTAssertEqual(InputEditing.saveLine(cid: "abc"), "/save abc")
+    }
+
     func testAttachLineQuotesPathsWithSpaces() {
         XCTAssertEqual(InputEditing.attachLine(path: "/tmp/a.png"), "/attach /tmp/a.png")
         XCTAssertEqual(InputEditing.attachLine(path: "/tmp/my pic.png"), "/attach \"/tmp/my pic.png\"")

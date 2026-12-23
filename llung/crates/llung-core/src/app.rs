@@ -153,7 +153,7 @@ pub fn build_swarm_with_agent_version(
                     StreamProtocol::new(crate::media::image::IMAGE_PROTOCOL),
                     ProtocolSupport::Full,
                 )],
-                ReqResConfig::default().with_request_timeout(Duration::from_secs(30)),
+                ReqResConfig::default().with_request_timeout(crate::media::image::IMAGE_REQUEST_TIMEOUT),
             );
             let history_sync = HistorySyncBehaviour::new(
                 [(StreamProtocol::new(SYNC_PROTOCOL), ProtocolSupport::Full)],

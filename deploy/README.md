@@ -83,6 +83,9 @@ Server (`crates/relay`), all via env with sane defaults:
 | `LLUNG_RELAY_LISTEN_V6` | true | also listen on `/ip6/::` (TCP+QUIC); failure to bind is logged, not fatal |
 | `LLUNG_RELAY_ANNOUNCE` | – | comma-separated public multiaddrs. **Required behind NAT**; on a plain VPS the relay learns its addresses from identify. Reservations are answered with these addresses — without any, clients get `NoAddressesInReservation`. |
 | `LLUNG_RELAY_MAX_RESERVATIONS` | 512 | reservation slots |
+| `LLUNG_RELAY_MAX_TOTAL_MB` | 8192 | disk budget of the attachment cache (avatars, images up to 8 MiB, text files and PDFs up to 32 MiB); the entries expiring soonest are evicted past it |
+| `LLUNG_RELAY_MAX_IMAGES` | 4096 | most cached attachments |
+| `LLUNG_RELAY_IMAGE_TTL_SECS` | 2592000 | 30 days: how long an attachment stays without being put again |
 
 Size circuit seconds/bytes for YOUR bandwidth: every relayed byte
 crosses the VPS twice. The 60-second stats line reports live

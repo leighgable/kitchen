@@ -33,11 +33,24 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// The attachment for the file at `path`. Its mime type is guessed
+    /// from the file name; a file whose name says nothing the transfer
+    /// protocol carries, but whose content is UTF-8 text, is
+    /// `text/plain`. An image is opened to read its size, which fails
+    /// for a file that is not a readable image.
     pub fn from_path(path: &str, cid: String) -> Result<Self, Box<dyn Error>> {
+        use crate::media::image::{BlobKind, MAX_DOCUMENT_BYTES};
         let metadata = std::fs::metadata(path)?;
-        let mime = mime_guess::from_path(path)
+        let mut mime = mime_guess::from_path(path)
             .first_or_octet_stream()
             .to_string();
+        let named = BlobKind::of(&mime).is_some() || mime.starts_with("audio/") || mime.starts_with("video/");
+        if !named && metadata.len() <= MAX_DOCUMENT_BYTES as u64 {
+            let bytes = std::fs::read(path)?;
+            if !bytes.is_empty() && !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok() {
+                mime = "text/plain".to_string();
+            }
+        }
         let (width, height) = if mime.starts_with("image/") {
             let img = image::open(path)?;
             (Some(img.width()), Some(img.height()))
@@ -60,16 +73,13 @@ impl Attachment {
     }
 
     fn detect_kind(mime: &str) -> AttachmentKind {
-        if mime.starts_with("image/") {
-            AttachmentKind::Image
-        } else if mime.starts_with("audio/") {
-            AttachmentKind::Audio
-        } else if mime.starts_with("video/") {
-            AttachmentKind::Video
-        } else if mime.starts_with("application/pdf") || mime == "text/plain" {
-            AttachmentKind::Document
-        } else {
-            AttachmentKind::Unknown
+        use crate::media::image::BlobKind;
+        match BlobKind::of(mime) {
+            Some(BlobKind::Image) => AttachmentKind::Image,
+            Some(BlobKind::Text | BlobKind::Pdf) => AttachmentKind::Document,
+            None if mime.starts_with("audio/") => AttachmentKind::Audio,
+            None if mime.starts_with("video/") => AttachmentKind::Video,
+            None => AttachmentKind::Unknown,
         }
     }
 }
@@ -269,6 +279,29 @@ mod tests {
             width: Some(640),
             height: Some(480),
         }
+    }
+
+    #[test]
+    fn files_are_documents_by_name_or_by_content() {
+        let dir = std::env::temp_dir().join(format!("llung-attachment-kinds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kind_of = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let a = Attachment::from_path(path.to_str().unwrap(), "cid".into()).unwrap();
+            (a.kind, a.mime_type)
+        };
+        assert_eq!(kind_of("notes.md", b"# hi").0, AttachmentKind::Document);
+        assert_eq!(kind_of("paper.pdf", b"%PDF-1.7").0, AttachmentKind::Document);
+        assert_eq!(kind_of("data.json", b"{}").0, AttachmentKind::Document);
+        // No telling name, text content.
+        assert_eq!(kind_of("Makefile", b"all:\n\ttrue\n"), (AttachmentKind::Document, "text/plain".into()));
+        assert_eq!(kind_of("run.sh", b"#!/bin/sh\n").0, AttachmentKind::Document);
+        // No telling name, binary content.
+        assert_eq!(kind_of("blob", &[0, 159, 146, 150]).0, AttachmentKind::Unknown);
+        assert_eq!(kind_of("archive.zip", b"PK\x03\x04\x14\x00\x00\x00").0, AttachmentKind::Unknown);
+        assert_eq!(kind_of("clip.mp3", b"ID3").0, AttachmentKind::Audio);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

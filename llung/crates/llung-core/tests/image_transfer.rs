@@ -183,4 +183,44 @@ async fn put_then_get_round_trip_via_relay_marked_peer() {
     let (mime, bytes) = served.expect("put image must be served back by the relay");
     assert_eq!(mime, "image/png");
     assert_eq!(bytes, data);
+
+    // Phase 3: a PDF larger than the image cap travels the same way.
+    // Its bytes take two bytes each on the wire.
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.resize(llung_core::media::image::MAX_IMAGE_BYTES + 4096, 0xfe);
+    let pdf_cid = image_cid(&pdf);
+    client_cmd
+        .send(NetworkCommand::PublishImage {
+            cid: pdf_cid.clone(),
+            mime_type: "application/pdf".into(),
+            data: pdf.clone(),
+        })
+        .await
+        .unwrap();
+    let mut served = None;
+    for _ in 0..50 {
+        if let Some(found) = get_image(&client_cmd, &pdf_cid).await {
+            served = Some(found);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (mime, bytes) = served.expect("put document must be served back by the relay");
+    assert_eq!(mime, "application/pdf");
+    assert_eq!(bytes.len(), pdf.len());
+    assert_eq!(image_cid(&bytes), pdf_cid);
+
+    // A type the protocol does not carry never reaches the relay.
+    let zip = b"PK\x03\x04\x14\x00".to_vec();
+    let zip_cid = image_cid(&zip);
+    client_cmd
+        .send(NetworkCommand::PublishImage {
+            cid: zip_cid.clone(),
+            mime_type: "application/zip".into(),
+            data: zip,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(get_image(&client_cmd, &zip_cid).await.is_none());
 }
