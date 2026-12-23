@@ -29,7 +29,6 @@ mod theme;
 mod tool_panel;
 
 use app::{App, ThemeStartup};
-use settings::Settings;
 use theme::{ColorMode, Theme};
 
 const USAGE: &str = "\
@@ -41,7 +40,10 @@ Options:
   --list-themes     List available themes and exit
   -h, --help        Show this help
 
-Environment:
+Settings:
+  ~/.config/llung/settings.json holds every option; /settings in the chat
+  lists and changes them. A setting's environment variable wins over the
+  file:
   LLUNG_THEME       Theme selection, overridden by --theme
   LLUNG_COLOR_MODE  Force color mode: truecolor | 256
   LLUNG_GRAPHICS    Force image backend: kitty | halfblocks
@@ -84,29 +86,28 @@ fn parse_args() -> Result<Cli, String> {
 }
 
 /// Resolve the startup theme. Precedence: `--theme` (this session only)
-/// > `LLUNG_THEME` > saved setting > `system`.
+/// > the `theme` setting (`LLUNG_THEME`, then the settings file) >
+/// `system`.
 ///
 /// A bad `--theme` is a hard error, reported before the TUI starts. A bad
 /// env or saved selection falls back to `system`, with a notice shown in
 /// the chat.
 fn initial_theme(cli_theme: Option<String>) -> Result<ThemeStartup, String> {
     let mode = ColorMode::detect();
-    let (settings, settings_err) = Settings::load();
-    let mut notices: Vec<String> = settings_err
+    let mut notices: Vec<String> = llung_settings::load_error()
         .into_iter()
         .map(|e| format!("Settings ignored: {e}"))
         .collect();
 
     if let Some(sel) = cli_theme {
         let theme = Theme::select(&sel, mode).map_err(|e| format!("--theme: {e}"))?;
-        return Ok(ThemeStartup { theme, selection: sel, settings, notices });
+        return Ok(ThemeStartup { theme, selection: sel, notices });
     }
 
-    let env = std::env::var("LLUNG_THEME").ok().filter(|s| !s.trim().is_empty());
-    let (source, sel) = match (&env, settings.theme()) {
-        (Some(sel), _) => ("LLUNG_THEME", sel.clone()),
-        (None, Some(sel)) => ("saved theme", sel.to_string()),
-        (None, None) => ("default", "system".to_string()),
+    let (source, sel) = match llung_settings::keys::THEME.resolved() {
+        Some((sel, llung_settings::Source::Env(var))) => (var, sel),
+        Some((sel, llung_settings::Source::File)) => ("saved theme", sel),
+        None => ("default", "system".to_string()),
     };
     let (theme, selection) = match Theme::select(&sel, mode) {
         Ok(t) => (t, sel),
@@ -116,18 +117,18 @@ fn initial_theme(cli_theme: Option<String>) -> Result<ThemeStartup, String> {
             (Theme::system(mode), "system".to_string())
         }
     };
-    Ok(ThemeStartup { theme, selection, settings, notices })
+    Ok(ThemeStartup { theme, selection, notices })
 }
 
 /// Where the log goes — a per-user location, never the launch
 /// directory (which may be any project, or read-only like `/`):
 ///
-/// * `LLUNG_LOG_FILE` overrides.
+/// * The `logFile` setting overrides.
 /// * Linux/BSD: `$XDG_STATE_HOME/llung/llung.log` (~/.local/state/…).
 /// * macOS: `~/Library/Logs/llung/llung.log`.
 /// * Elsewhere: the local data dir, else the temp dir.
 fn log_file_path() -> std::path::PathBuf {
-    if let Some(p) = std::env::var_os("LLUNG_LOG_FILE").filter(|p| !p.is_empty()) {
+    if let Some(p) = llung_settings::keys::LOG_FILE.text() {
         return std::path::PathBuf::from(p);
     }
     let dir = if cfg!(target_os = "macos") {
@@ -174,6 +175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Logging is best-effort: an unwritable log location must never
     // stop the app from starting (it used to `unwrap()` a file in the
     // launch directory).
+    llung_client::local::init_settings();
     let log_path = log_file_path();
     if let Some(dir) = log_path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -260,7 +262,7 @@ async fn run_tui(
     // The App owns everything from here: splash screen -> account load ->
     // registration (if needed) -> network start -> chat.
     let config = CoreConfig::new(db_path, llung_client::DEFAULT_TOPIC.to_string())
-        .with_relays(CoreConfig::relays_from_env());
+        .with_relays(CoreConfig::configured_relays());
     let mut app = App::new(term, config, machine, theme);
     app.run(&mut db).await
 }

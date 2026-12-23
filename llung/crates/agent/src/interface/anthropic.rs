@@ -63,15 +63,11 @@ pub struct Anthropic {
     idle_timeout: std::time::Duration,
 }
 
-fn env_nonempty(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|s| !s.is_empty())
-}
-
 impl Anthropic {
-    /// Claude `model` on the default endpoint (`LLUNG_ANTHROPIC_BASE_URL`
-    /// overrides it, e.g. for a proxy).
+    /// Claude `model` on the endpoint the `backends.anthropic.baseUrl`
+    /// setting names (e.g. a proxy), else the default endpoint.
     pub fn new(model: impl Into<String>) -> Self {
-        let base = env_nonempty("LLUNG_ANTHROPIC_BASE_URL").unwrap_or_else(|| DEFAULT_BASE_URL.into());
+        let base = llung_settings::keys::ANTHROPIC_BASE_URL.text().unwrap_or_else(|| DEFAULT_BASE_URL.into());
         Self::with_idle_timeout(base, model, model_idle_timeout())
     }
 
@@ -81,8 +77,8 @@ impl Anthropic {
         model: impl Into<String>,
         idle_timeout: std::time::Duration,
     ) -> Self {
-        let max_tokens = env_nonempty("LLUNG_ANTHROPIC_MAX_TOKENS")
-            .and_then(|s| s.parse::<u64>().ok())
+        let max_tokens = llung_settings::keys::ANTHROPIC_MAX_TOKENS
+            .number()
             .filter(|n| *n > 0)
             .unwrap_or(DEFAULT_MAX_TOKENS);
         Self {
@@ -133,7 +129,8 @@ impl Anthropic {
     /// the history compressor for Anthropic agents.
     pub fn compressor(&self) -> Self {
         let mut c = self.clone();
-        c.model = env_nonempty("LLUNG_ANTHROPIC_COMPRESSOR_MODEL")
+        c.model = llung_settings::keys::ANTHROPIC_COMPRESSOR_MODEL
+            .text()
             .unwrap_or_else(|| ANTHROPIC_COMPRESSOR_MODEL.into());
         c.thinking = None;
         // Every compressor call has a different prompt: nothing to reuse.

@@ -11,7 +11,7 @@
 //   endpoints). DNS is resolved once per hop, checked, and PINNED into
 //   that hop's client, so a rebinding DNS answer can't swap in
 //   127.0.0.1 between the check and the connect;
-// - optional host allowlist (`LLUNG_FETCH_ALLOW=github.com,arxiv.org`);
+// - optional host allowlist (the `web.fetchAllow` setting);
 // - bodies capped at 20 MiB.
 //
 // What comes back:
@@ -64,7 +64,7 @@ struct DownloadArgs {
     overwrite: bool,
 }
 
-/// web_download's hosts when `LLUNG_DOWNLOAD_ALLOW` is unset: dataset and
+/// web_download's hosts when the `web.downloadAllow` setting is unset: dataset and
 /// weight hosts (huggingface.co covers its hf.co CDNs, github.com its
 /// githubusercontent.com raw/release hosts). `*` allows any public host.
 const DEFAULT_DOWNLOAD_ALLOW: &str = "huggingface.co,github.com";
@@ -84,20 +84,20 @@ struct Policy {
     github_api: Option<String>,
     github_raw: Option<String>,
     github_token: Option<String>,
-    /// The env var the allowlist came from (error messages).
-    allow_var: &'static str,
+    /// The setting the allowlist came from (error messages).
+    allow_setting: &'static str,
 }
 
 impl Policy {
     fn from_env() -> Self {
         Self {
             allow: crate::settings::fetch_allow(),
-            allow_var: "LLUNG_FETCH_ALLOW",
+            allow_setting: llung_settings::keys::FETCH_ALLOW.name,
             ..Default::default()
         }
     }
 
-    /// web_download's policy: its OWN allowlist (`LLUNG_DOWNLOAD_ALLOW`,
+    /// web_download's policy: its OWN allowlist (`web.downloadAllow`,
     /// default [`DEFAULT_DOWNLOAD_ALLOW`]), so a standing web_download
     /// grant stays bounded to dataset/weight hosts.
     fn download_from_env() -> Self {
@@ -105,7 +105,7 @@ impl Policy {
         Self {
             // `*` = any public host (an empty list means "no allowlist").
             allow: if allow.iter().any(|h| h == "*") { Vec::new() } else { allow },
-            allow_var: "LLUNG_DOWNLOAD_ALLOW",
+            allow_setting: llung_settings::keys::DOWNLOAD_ALLOW.name,
             ..Default::default()
         }
     }
@@ -227,7 +227,7 @@ async fn vet(url: &Url, policy: &Policy) -> Result<Option<SocketAddr>, String> {
     if !policy.host_allowed(host) {
         return Err(format!(
             "web_fetch: host '{host}' is not in {} ({})",
-            if policy.allow_var.is_empty() { "the allowlist" } else { policy.allow_var },
+            if policy.allow_setting.is_empty() { "the allowlist" } else { policy.allow_setting },
             policy.allow.join(", ")
         ));
     }
@@ -353,8 +353,8 @@ async fn open(
 /// Tier::Net executor for `web_download`: stream one URL to
 /// `<runs>/downloads/<dest>` (writable and visible in every sandbox, so
 /// network-less sandboxed code — data prep, weight conversion — reads
-/// the file). Same SSRF vetting as web_fetch; hosts from
-/// `LLUNG_DOWNLOAD_ALLOW`.
+/// the file). Same SSRF vetting as web_fetch; hosts from the
+/// `web.downloadAllow` setting.
 pub async fn download(arguments_json: &str, places: &crate::places::Places) -> Result<String, String> {
     download_with(arguments_json, places, &Policy::download_from_env()).await
 }

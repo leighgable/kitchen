@@ -25,15 +25,8 @@ impl CoreConfig {
         self
     }
 
-    /// Relay multiaddrs from `LLUNG_RELAY` (comma-separated), the cheap
-    /// way to point every node at the same relay on a €5 VPS.
-    pub fn relays_from_env() -> Vec<String> {
-        std::env::var("LLUNG_RELAY")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect()
+    /// The relay multiaddrs of the `network.relays` setting.
+    pub fn configured_relays() -> Vec<String> {
+        llung_settings::keys::RELAYS.list().unwrap_or_default()
     }
 }

@@ -62,7 +62,8 @@ pub struct ClientConfig {
     pub db_path: String,
     /// Start topic; `None` = the client default (`introductions`).
     pub topic: Option<String>,
-    /// Relay multiaddrs (`LLUNG_RELAY` on the desktop clients). Phones
+    /// Relay multiaddrs (the `network.relays` setting on the desktop
+    /// clients). Phones
     /// behind CGNAT need at least one.
     pub relays: Vec<String>,
     /// Restore every remembered agent at startup. Desktop hosts say
@@ -472,6 +473,7 @@ fn change_report(
 /// The runtime settings; `None` where this build hosts no agents.
 #[uniffi::export]
 pub fn runtime_settings() -> Option<RuntimeSettingsDto> {
+    llung_client::local::init_settings();
     let view = llung_client::local::runtime_view()?;
     Some(RuntimeSettingsDto {
         server_url: view.server_url.into(),
@@ -492,6 +494,7 @@ pub fn runtime_settings() -> Option<RuntimeSettingsDto> {
 #[uniffi::export]
 pub fn change_runtime(change: RuntimeChangeDto) -> Result<ChangeReportDto, FfiError> {
     use agent_api::settings::Change as C;
+    llung_client::local::init_settings();
     let change = match change {
         RuntimeChangeDto::ServerUrl { url } => C::ServerUrl(url),
         RuntimeChangeDto::Model { id } => C::Model(id),
@@ -1241,6 +1244,7 @@ impl Client {
         config: ClientConfig,
         listener: Arc<dyn EventListener>,
     ) -> Result<Arc<Self>, FfiError> {
+        llung_client::local::init_settings();
         let rt = Arc::new(ClientRuntime(runtime()?));
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
         // Startup errors (bad db path, unreadable account) are reported

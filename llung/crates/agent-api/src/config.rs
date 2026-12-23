@@ -195,15 +195,11 @@ impl ModelProfile {
                 Self::small_model()
             }
         };
-        let env = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-        };
-        if let Some(bytes) = env("LLUNG_CONTEXT_BUDGET").filter(|b| *b > 0) {
+        use llung_settings::keys;
+        if let Some(bytes) = keys::CONTEXT_BUDGET.number().filter(|b| *b > 0) {
             profile.context_budget = bytes as usize;
         }
-        if let Some(steps) = env("LLUNG_MAX_TOOL_STEPS").filter(|s| *s > 0) {
+        if let Some(steps) = keys::MAX_TOOL_STEPS.number().filter(|s| *s > 0) {
             profile.max_tool_steps = steps.min(u32::MAX as u64) as u32;
         }
         profile

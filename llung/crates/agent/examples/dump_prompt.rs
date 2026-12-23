@@ -14,6 +14,7 @@ fn kind_tag(k: &llung_core::network::message::MessageKind) -> String {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    llung_settings::init();
     let db_path = std::env::args().nth(1).unwrap_or_else(|| {
         "/home/leigh/.local/share/llung/account/node.db".to_string()
     });

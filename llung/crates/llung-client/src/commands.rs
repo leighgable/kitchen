@@ -24,6 +24,57 @@ and unlocked with your login; `/key set`
 reads the key with hidden input, so it never sits in the chat history.
 LLUNG_<PROVIDER>_API_KEY overrides for one shell.";
 
+pub const SETTINGS_USAGE: &str = "\
+Usage: /settings [list] | /settings <key> | /settings set <key> <value> | /settings unset <key>
+
+Every option lives in one file, settings.json in the config directory
+(~/.config/llung, or $XDG_CONFIG_HOME/llung, or $LLUNG_CONFIG_DIR). A
+setting's environment variable, when set, wins over the file. Values are
+read when they are next used; theme, colorMode, graphics and logFile at
+the next launch. Lists take items separated by commas or spaces; flags
+take on or off.
+
+Not in the file: places (/places, saved in places.json), API keys (/key,
+in the login keyring), and LLUNG_SANDBOX, LLUNG_DATA_DIR and
+LLUNG_CONFIG_DIR, which are environment only.";
+
+/// `/settings` subcommands.
+#[derive(Debug, PartialEq)]
+pub enum SettingsCommand {
+    List,
+    Show { key: &'static llung_settings::Key },
+    Set { key: &'static llung_settings::Key, value: serde_json::Value },
+    Unset { key: &'static llung_settings::Key },
+}
+
+/// Parse the arguments of `/settings`. A key that is not a setting and
+/// a value of the wrong kind are errors that name the problem.
+pub fn parse_settings_command(args: &str) -> Result<SettingsCommand, String> {
+    let key = |name: &str| {
+        llung_settings::keys::find(name)
+            .ok_or_else(|| format!("'{name}' is not a setting — /settings lists them"))
+    };
+    let args = args.trim();
+    let (sub, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    let rest = rest.trim();
+    match sub {
+        "" | "list" if rest.is_empty() => Ok(SettingsCommand::List),
+        "set" => {
+            let (name, raw) = rest.split_once(char::is_whitespace).ok_or(SETTINGS_USAGE)?;
+            let key = key(name)?;
+            let value = key.parse(raw).map_err(|e| format!("{}: {e}", key.name))?;
+            Ok(SettingsCommand::Set { key, value })
+        }
+        "unset" | "reset" if !rest.is_empty() && !rest.contains(char::is_whitespace) => {
+            Ok(SettingsCommand::Unset { key: key(rest)? })
+        }
+        name if rest.is_empty() && !matches!(name, "list" | "unset" | "reset") => {
+            Ok(SettingsCommand::Show { key: key(name)? })
+        }
+        _ => Err(SETTINGS_USAGE.into()),
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeyCommand {
     List,
@@ -83,9 +134,9 @@ timeout  — per-evaluation wall-clock cap for repl, gpu:torch and cad
 <path>   — a Python venv, a bin directory or an interpreter binary;
            interpreters there are used before the ones on PATH
 
-Saved to ~/.config/llung/runtime.json. LLUNG_LLAMA_URL, LLUNG_LLAMA_MODEL,
-LLUNG_TOOL_PROTOCOL and LLUNG_MAX_TIMEOUT_SECS override the saved values
-at launch.";
+Saved in settings.json (/settings). LLUNG_LLAMA_URL, LLUNG_LLAMA_MODEL,
+LLUNG_TOOL_PROTOCOL and LLUNG_MAX_TIMEOUT_SECS, when set, win over the
+saved values.";
 
 pub const WEB_USAGE: &str = "Usage: /web fetch <url> [start=<n>] [max_chars=<n>]
        /web download <url> [dest=<path>] [overwrite]
@@ -101,8 +152,8 @@ allow         — hosts that may be fetched (suffix match; `*` = any public
 download-allow — hosts for web_download (default: huggingface.co,github.com).
                 Replaces the saved list. `reset` restores default.
 
-Saved to ~/.config/llung/runtime.json. LLUNG_FETCH_ALLOW and
-LLUNG_DOWNLOAD_ALLOW override the saved values at launch.";
+Saved in settings.json (/settings). LLUNG_FETCH_ALLOW and
+LLUNG_DOWNLOAD_ALLOW, when set, win over the saved values.";
 
 /// `/timeout 5m | 1h | 90 | 2d` -> seconds. Bare numbers are seconds;
 /// suffixes combine (`1h30m`). `reset` is handled by the caller.
@@ -407,6 +458,7 @@ pub fn help_text() -> Vec<String> {
         "  /web allow [list|add <host>|rm <host>|reset] — hosts that may be fetched".into(),
         "  /web download-allow [list|add <host>|rm <host>|reset] — hosts for web_download".into(),
         "  /interpreters [add <path> | rm <path>] — venvs or directories whose interpreters agents use ahead of PATH (saved)".into(),
+        "  /settings [<key>] — every option, its value and where it comes from · /settings set <key> <value> · /settings unset <key> (saved in settings.json)".into(),
         "  /attach <path> [caption] — send an image".into(),
         "  /peers · /chats · /media — toggle the sidebars".into(),
         "  /theme <name | light/dark | path.json> · /theme reload — theme picker".into(),
@@ -446,6 +498,35 @@ mod tests {
         assert!(parse_key_command("set").is_err());
         assert!(parse_key_command("set a b").is_err());
         assert!(parse_key_command("frobnicate kimi").is_err());
+    }
+
+    #[test]
+    fn settings_command_parsing() {
+        use llung_settings::keys;
+        use serde_json::json;
+        let p = parse_settings_command;
+        assert_eq!(p(""), Ok(SettingsCommand::List));
+        assert_eq!(p(" list "), Ok(SettingsCommand::List));
+        assert_eq!(p("theme"), Ok(SettingsCommand::Show { key: &keys::THEME }));
+        assert_eq!(
+            p("set modelServer.url http://localhost:1234/v1"),
+            Ok(SettingsCommand::Set { key: &keys::MODEL_SERVER_URL, value: json!("http://localhost:1234/v1") })
+        );
+        assert_eq!(
+            p("set web.fetchAllow github.com, arxiv.org"),
+            Ok(SettingsCommand::Set { key: &keys::FETCH_ALLOW, value: json!(["github.com", "arxiv.org"]) })
+        );
+        assert_eq!(
+            p("set agent.allowBlockingWaits on"),
+            Ok(SettingsCommand::Set { key: &keys::ALLOW_BLOCKING_WAITS, value: json!(true) })
+        );
+        assert_eq!(p("unset repl.timeoutSecs"), Ok(SettingsCommand::Unset { key: &keys::REPL_TIMEOUT }));
+        assert!(p("set agent.maxToolSteps many").unwrap_err().contains("agent.maxToolSteps"));
+        assert!(p("set nope 1").unwrap_err().contains("not a setting"));
+        assert!(p("nope").unwrap_err().contains("not a setting"));
+        for usage in ["set theme", "set", "unset", "unset a b", "list extra"] {
+            assert_eq!(p(usage), Err(SETTINGS_USAGE.to_string()), "{usage}");
+        }
     }
 
     #[test]

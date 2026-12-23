@@ -125,7 +125,7 @@ impl ClientCore {
             CoreConfig {
                 db_path: self.config.db_path.clone(),
                 chat_topic: home_topic.clone(),
-                relays: CoreConfig::relays_from_env(),
+                relays: CoreConfig::configured_relays(),
             },
             agent_id.machine,
             agent_id.being.clone(),
@@ -247,9 +247,9 @@ impl ClientCore {
         let mut comp_cfg = agent_api::CompressorConfig::from_db(
             db.compressor_config_load(&agent_id.being.being_id)?,
         );
-        // LLUNG_COMPRESSOR=rules forces truncation regardless of the
-        // persisted choice (an explicit escape hatch).
-        if std::env::var("LLUNG_COMPRESSOR").is_ok_and(|v| v.eq_ignore_ascii_case("rules")) {
+        // `compact.mode` = rules forces truncation regardless of the
+        // persisted choice.
+        if llung_settings::keys::COMPACT_MODE.text().is_some_and(|v| v.eq_ignore_ascii_case("rules")) {
             comp_cfg = agent_api::CompressorConfig::default();
         }
         let compressor = agent::history::build_compressor(

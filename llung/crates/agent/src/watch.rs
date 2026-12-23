@@ -384,9 +384,9 @@ fn code_of(tool: &str, arguments: &str) -> Option<String> {
 /// Reject a tool call that would block the turn waiting: one long
 /// `sleep` (python `time.sleep(600)`, shell `sleep 10m`) or a polling
 /// loop (`while ...: ... sleep(30)`). The model is told to use `watch`
-/// instead. `LLUNG_ALLOW_BLOCKING_WAITS=1` turns the lint off.
+/// instead. The `agent.allowBlockingWaits` setting turns the lint off.
 pub fn blocking_wait(tool: &str, arguments: &str) -> Option<String> {
-    if std::env::var("LLUNG_ALLOW_BLOCKING_WAITS").is_ok_and(|v| v == "1") {
+    if llung_settings::keys::ALLOW_BLOCKING_WAITS.flag() == Some(true) {
         return None;
     }
     let code = code_of(tool, arguments)?;

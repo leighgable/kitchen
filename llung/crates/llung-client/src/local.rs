@@ -117,6 +117,15 @@ mod imp {
         Some(agent::settings::view())
     }
 
+    /// Start reading the settings file and move a `runtime.json` left
+    /// beside it into it. Safe to call more than once.
+    pub fn init_settings() {
+        llung_settings::init();
+        if let Some(line) = agent::settings::adopt_runtime_file() {
+            tracing::info!("{line}");
+        }
+    }
+
     /// Ask the local model server which models it serves, waiting at
     /// most five seconds.
     pub async fn model_server_status() -> Option<agent_api::settings::ServerStatus> {
@@ -189,6 +198,11 @@ mod imp {
     /// `None`: this device has no runtime settings.
     pub fn runtime_view() -> Option<agent_api::settings::View> {
         None
+    }
+
+    /// Start reading the settings file. Safe to call more than once.
+    pub fn init_settings() {
+        llung_settings::init();
     }
 
     /// `None`: this device uses no local model server.

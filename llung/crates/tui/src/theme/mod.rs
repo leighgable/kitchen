@@ -387,7 +387,7 @@ pub fn theme_dirs() -> Vec<PathBuf> {
     };
     let home = env("HOME");
     let mut dirs = Vec::new();
-    if let Some(cfg) = crate::settings::config_dir() {
+    if let Some(cfg) = llung_settings::config_dir() {
         dirs.push(cfg.join("themes"));
     }
     if let Some(pi) =

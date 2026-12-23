@@ -40,7 +40,7 @@ impl Env {
     pub fn from_process() -> Self {
         let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
         Self {
-            llung_graphics: var("LLUNG_GRAPHICS"),
+            llung_graphics: llung_settings::keys::GRAPHICS.text(),
             term: var("TERM"),
             term_program: var("TERM_PROGRAM"),
             kitty_window_id: var("KITTY_WINDOW_ID"),
@@ -56,13 +56,13 @@ impl Env {
 /// The query proves the protocol exists, but not that the terminal
 /// supports *Unicode placeholders*, which we rely on (several terminals
 /// implement the protocol partially). So Kitty mode also requires a
-/// terminal known to support them. `LLUNG_GRAPHICS=kitty|halfblocks`
-/// overrides everything.
+/// terminal known to support them. The `graphics` setting
+/// (`kitty` | `halfblocks`) overrides everything.
 pub fn decide(env: &Env, kitty_ok: bool) -> (Graphics, String) {
     match env.llung_graphics.as_deref().map(str::to_ascii_lowercase).as_deref() {
-        Some("kitty") => return (Graphics::Kitty, "forced by LLUNG_GRAPHICS".into()),
-        Some("halfblocks") => return (Graphics::HalfBlocks, "forced by LLUNG_GRAPHICS".into()),
-        Some(other) => tracing::warn!("LLUNG_GRAPHICS={other} unknown (kitty|halfblocks)"),
+        Some("kitty") => return (Graphics::Kitty, "forced by the graphics setting".into()),
+        Some("halfblocks") => return (Graphics::HalfBlocks, "forced by the graphics setting".into()),
+        Some(other) => tracing::warn!("graphics setting '{other}' unknown (kitty|halfblocks)"),
         None => {}
     }
 
@@ -95,7 +95,7 @@ pub fn decide(env: &Env, kitty_ok: bool) -> (Graphics, String) {
         (
             Graphics::HalfBlocks,
             "Kitty graphics answered, but Unicode placeholder support is unverified \
-             for this terminal; set LLUNG_GRAPHICS=kitty to try"
+             for this terminal; /settings set graphics kitty to try"
                 .into(),
         )
     }

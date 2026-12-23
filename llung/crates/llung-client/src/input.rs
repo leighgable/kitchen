@@ -223,6 +223,10 @@ impl ClientCore {
                 }
                 Ok(KeyCommand::Delete { provider }) => self.delete_key(provider).await,
             },
+            "/settings" => match crate::commands::parse_settings_command(args) {
+                Err(usage) => self.notice(usage),
+                Ok(command) => self.settings_command(command),
+            },
             "/compact" => self.compact_command(args).await,
             // Plan C6 (device side): answer a forwarded prompt, or send a
             // signed kill-switch command to a host machine.

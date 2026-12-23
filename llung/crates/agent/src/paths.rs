@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 /// Directory holding the wasm tool components. First match wins:
 ///
-/// 1. `LLUNG_TOOLS_DIR` (explicit override, used as-is).
+/// 1. The `tools.dir` setting (used as-is).
 /// 2. Next to the executable — how packaged builds ship:
 ///    `<exe dir>/runtime-tools`, `<exe dir>/../Resources/runtime-tools`
 ///    (macOS / iOS app bundles), `<exe dir>/../share/llung/runtime-tools`
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Not cached: a few `stat`s per tool call, and tests change the env.
 pub fn tools_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LLUNG_TOOLS_DIR").filter(|d| !d.is_empty()) {
+    if let Some(dir) = llung_settings::keys::TOOLS_DIR.text() {
         return PathBuf::from(dir);
     }
     let mut candidates: Vec<PathBuf> = Vec::new();

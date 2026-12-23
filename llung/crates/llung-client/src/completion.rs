@@ -85,6 +85,7 @@ pub fn for_input_with_peers(
         .or_else(|| invite_completion(text, token, start, end, peers))
         .or_else(|| spawn_completion(text, token, start, end))
         .or_else(|| compact_completion(text, token, start, end))
+        .or_else(|| settings_completion(text, token, start, end))
 }
 
 /// Every slash command with a one-line description, in `/help` order.
@@ -106,6 +107,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/modelserver", "the local model server"),
     ("/interpreters", "interpreter directories"),
     ("/timeout", "evaluation timeout"),
+    ("/settings", "every option in settings.json"),
     ("/web", "fetch & download web resources"),
     ("/attach", "send an image"),
     ("/plot", "plot a CSV file"),
@@ -793,6 +795,74 @@ fn compact_completion(text: &str, token: &str, start: usize, end: usize) -> Opti
 }
 
 // ---------------------------------------------------------------------------
+// /settings completion: the subcommand, the setting's name, and on/off
+// for a flag.
+// ---------------------------------------------------------------------------
+
+fn settings_completion(text: &str, token: &str, start: usize, end: usize) -> Option<Completion> {
+    let before: Vec<&str> = text[..start].split(' ').filter(|t| !t.is_empty()).collect();
+    if before.first().copied() != Some("/settings") {
+        return None;
+    }
+    let picker = |title: &str, items: Vec<Item>, enter_accepts: bool| {
+        (!items.is_empty()).then_some(Completion {
+            replace_start: start,
+            replace_end: end,
+            title: title.to_string(),
+            items,
+            selected: 0,
+            enter_accepts,
+        })
+    };
+    let keys = |saved_only: bool, suffix: &str| -> Vec<Item> {
+        llung_settings::keys::ALL
+            .iter()
+            .filter(|key| !saved_only || key.saved().is_some())
+            .filter(|key| fuzzy(key.name, token).is_some())
+            .map(|key| Item {
+                label: key.name.to_string(),
+                detail: key.about.to_string(),
+                replace: format!("{}{suffix}", key.name),
+                keep_open: false,
+            })
+            .collect()
+    };
+    match before[1..] {
+        // Subcommand position: bare `/settings` is a complete line.
+        [] => {
+            let items: Vec<Item> = [
+                ("set", "save a value", true),
+                ("unset", "remove a saved value", true),
+                ("list", "every setting and its value", false),
+            ]
+            .into_iter()
+            .filter(|(name, _, _)| fuzzy(name, token).is_some())
+            .map(|(name, detail, keep_open)| Item {
+                label: name.to_string(),
+                detail: detail.to_string(),
+                replace: format!("{name} "),
+                keep_open,
+            })
+            .collect();
+            picker("/settings · action", items, !token.is_empty() && token != "list")
+        }
+        ["set"] if llung_settings::keys::find(token).is_none() => picker("/settings set", keys(false, " "), true),
+        ["unset" | "reset"] if llung_settings::keys::find(token).is_none() => {
+            picker("/settings unset", keys(true, ""), true)
+        }
+        ["set", name] if llung_settings::keys::find(name).is_some_and(|k| k.kind == llung_settings::Kind::Flag) => {
+            let items = ["on", "off"]
+                .into_iter()
+                .filter(|v| *v != token && fuzzy(v, token).is_some())
+                .map(|v| Item { label: v.into(), detail: String::new(), replace: v.into(), keep_open: false })
+                .collect();
+            picker(&format!("/settings set {name}"), items, true)
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Fuzzy filter: substring first (earlier + shorter wins), subsequence
 // fallback. No new dependency — the catalogs and directories are small.
 // ---------------------------------------------------------------------------
@@ -982,6 +1052,28 @@ mod tests {
         assert!(for_input("hey @plotter", 12, "").is_none());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn settings_complete_subcommand_key_and_flag_value() {
+        let pick = |text: &str| for_input(text, text.len(), "");
+        let c = pick("/settings ").unwrap();
+        assert_eq!(labels(&c), vec!["set", "unset", "list"]);
+        assert!(!c.enter_accepts);
+
+        let c = pick("/settings set modelS").unwrap();
+        assert_eq!(c.title, "/settings set");
+        assert!(labels(&c).contains(&"modelServer.url"));
+        assert!(c.items.iter().all(|i| i.replace.ends_with(' ') && !i.keep_open));
+        // A finished key: nothing more to pick for a text value.
+        assert!(pick("/settings set modelServer.url").is_none());
+        assert!(pick("/settings set modelServer.url http").is_none());
+
+        let c = pick("/settings set agent.allowBlockingWaits ").unwrap();
+        assert_eq!(labels(&c), vec!["on", "off"]);
+        assert!(pick("/settings set agent.allowBlockingWaits on").is_none());
+        // Nothing is saved in the test process: nothing to unset.
+        assert!(pick("/settings unset ").is_none());
     }
 
     #[test]

@@ -122,14 +122,8 @@ pub const WATCH_REQUESTS_FILE: &str = ".llung-watch-requests.jsonl";
 /// finishing (the app died mid-turn each time) are dropped on restore.
 const MAX_INBOX_ATTEMPTS: u32 = 3;
 
-fn env_secs(var: &str, default: u64) -> std::time::Duration {
-    std::time::Duration::from_secs(
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|s| *s > 0)
-            .unwrap_or(default),
-    )
+fn setting_secs(key: &llung_settings::Key, default: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(key.number().filter(|s| *s > 0).unwrap_or(default))
 }
 
 /// Upper bound on `zoom` re-asks per turn — the model must not be able
@@ -333,8 +327,8 @@ impl AgentLoopContext {
             watches: Vec::new(),
             next_watch_id: 1,
             status,
-            turn_timeout: env_secs("LLUNG_TURN_TIMEOUT_SECS", 2 * 3600),
-            permission_timeout: env_secs("LLUNG_PERMISSION_TIMEOUT_SECS", 15 * 60),
+            turn_timeout: setting_secs(&llung_settings::keys::TURN_TIMEOUT, 2 * 3600),
+            permission_timeout: setting_secs(&llung_settings::keys::PERMISSION_TIMEOUT, 15 * 60),
         }
     }
 

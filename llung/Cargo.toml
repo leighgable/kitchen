@@ -1,5 +1,6 @@
 [workspace]
 members = [
+  "crates/llung-settings",
   "crates/llung-core",
   "crates/llung-client",
   "crates/cli",
