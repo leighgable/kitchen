@@ -86,6 +86,66 @@ pub fn merged_spawn_terms(typed: &[String], stored: Option<&[String]>, defaults:
     terms
 }
 
+/// The options of one `/agent spawn`, parsed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnChoice {
+    pub backend_kind: agent_api::config::BackendKind,
+    /// `None`: the backend's default model.
+    pub model: Option<String>,
+    pub thinking: Option<agent_api::config::ThinkingLevel>,
+    /// `None`: no `wake=` term.
+    pub wake_on_run_end: Option<bool>,
+}
+
+impl SpawnChoice {
+    /// Parse option terms (`backend=`, `model=`, `thinking=`, `wake=`).
+    /// A backend left out is the built-in one. The error is the line to
+    /// show for the first term that is not understood.
+    pub fn parse(terms: &[String]) -> Result<Self, String> {
+        use agent_api::config::{BackendKind, ThinkingLevel};
+        let mut choice = Self {
+            backend_kind: BackendKind::default(),
+            model: None,
+            thinking: None,
+            wake_on_run_end: None,
+        };
+        for term in terms.iter().map(String::as_str) {
+            if let Some(value) = term.strip_prefix("wake=") {
+                choice.wake_on_run_end = Some(
+                    llung_settings::parse_flag(value)
+                        .ok_or_else(|| format!("Unknown wake value '{value}'. Try: wake=on | wake=off"))?,
+                );
+            } else if let Some(value) = term.strip_prefix("backend=") {
+                choice.backend_kind = BackendKind::parse(value).ok_or_else(|| {
+                    format!(
+                        "Unknown backend '{value}'. Try: llamacpp, lemonade, ollama, kimi-coding, anthropic, qwen, deepseek, nvidia"
+                    )
+                })?;
+            } else if let Some(value) = term.strip_prefix("model=") {
+                choice.model = Some(value.to_string());
+            } else if let Some(value) = term.strip_prefix("thinking=") {
+                choice.thinking = Some(
+                    ThinkingLevel::parse(value)
+                        .ok_or_else(|| format!("Unknown thinking level '{value}'. Try: low, medium, high"))?,
+                );
+            } else {
+                return Err(format!("Unknown term '{term}'. {}", crate::commands::SPAWN_USAGE));
+            }
+        }
+        Ok(choice)
+    }
+}
+
+/// Whether two term lists name the same options, in any order.
+pub fn same_terms(a: &[String], b: &[String]) -> bool {
+    let sorted = |terms: &[String]| {
+        let mut terms = terms.to_vec();
+        terms.sort();
+        terms
+    };
+    sorted(a) == sorted(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,5 +228,33 @@ mod tests {
             merged_spawn_terms(&typed, Some(&terms(&["model=x"])), &SpawnDefaults::default()),
             terms(&["backend=nope", "colour=red"])
         );
+    }
+
+    #[test]
+    fn spawn_terms_parse_or_name_the_bad_term() {
+        use agent_api::config::{BackendKind, ThinkingLevel};
+        assert_eq!(
+            SpawnChoice::parse(&terms(&["backend=claude", "model=claude-opus-4-5", "thinking=high", "wake=on"])),
+            Ok(SpawnChoice {
+                backend_kind: BackendKind::Anthropic,
+                model: Some("claude-opus-4-5".into()),
+                thinking: Some(ThinkingLevel::High),
+                wake_on_run_end: Some(true),
+            })
+        );
+        let bare = SpawnChoice::parse(&[]).unwrap();
+        assert_eq!(bare.backend_kind, BackendKind::default());
+        assert_eq!((bare.model, bare.thinking, bare.wake_on_run_end), (None, None, None));
+        assert!(SpawnChoice::parse(&terms(&["backend=nope"])).unwrap_err().contains("Unknown backend 'nope'"));
+        assert!(SpawnChoice::parse(&terms(&["thinking=max"])).unwrap_err().contains("thinking level"));
+        assert!(SpawnChoice::parse(&terms(&["wake=maybe"])).unwrap_err().contains("wake"));
+        assert!(SpawnChoice::parse(&terms(&["colour=red"])).unwrap_err().contains("Unknown term 'colour=red'"));
+    }
+
+    #[test]
+    fn term_lists_compare_without_order() {
+        assert!(same_terms(&terms(&["backend=qwen", "model=x"]), &terms(&["model=x", "backend=qwen"])));
+        assert!(!same_terms(&terms(&["backend=qwen"]), &terms(&["backend=qwen", "model=x"])));
+        assert!(same_terms(&[], &[]));
     }
 }

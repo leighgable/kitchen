@@ -18,7 +18,43 @@ pub use anthropic::Anthropic;
 
 /// Multimodal input: resolve an attachment's content id to its cached
 /// bytes.
-type MediaLookupFn = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
+pub type MediaLookupFn = dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync;
+
+/// The chat backend `config` names, with `api_key` and `media_lookup`
+/// attached when given. For the local llama-server the model id is the
+/// one the server reports, when it answers.
+pub async fn build_backend(
+    config: &AgentConfig,
+    api_key: Option<String>,
+    media_lookup: Option<std::sync::Arc<MediaLookupFn>>,
+) -> Box<dyn Backend> {
+    match config.backend {
+        BackendKind::Anthropic => {
+            let mut claude = Anthropic::from_config(config);
+            if let Some(lookup) = media_lookup {
+                claude = claude.with_media_lookup(move |cid: &str| lookup(cid));
+            }
+            if let Some(key) = api_key {
+                claude = claude.with_api_key(key);
+            }
+            Box::new(claude)
+        }
+        _ => {
+            let mut backend = OpenAiCompatible::from_config(config);
+            if let Some(lookup) = media_lookup {
+                backend = backend.with_media_lookup(move |cid: &str| lookup(cid));
+            }
+            if let Some(key) = api_key {
+                backend = backend.with_api_key(key);
+            }
+            // llama-server identifies models by their full GGUF path.
+            if config.backend == BackendKind::LlamaCpp {
+                backend.discover_model().await;
+            }
+            Box::new(backend)
+        }
+    }
+}
 
 /// Default port of the local llama-server (`BackendKind::LlamaCpp`).
 pub const LLAMA_DEFAULT_PORT: u16 = 9931;

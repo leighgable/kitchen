@@ -371,7 +371,7 @@ struct SpawnSheet: View {
                 Label("A name has no spaces or = and does not start with - / # @.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             }
-            Text("A name used before resumes that agent with its identity and unanswered messages. What you leave unchanged here stays as its last spawn; for a new name it is your default, as shown.")
+            Text("A name used before resumes that agent with its identity and unanswered messages; a running agent moves to the backend or model you change, without a restart. What you leave unchanged here stays as its last spawn; for a new name it is your default, as shown.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if let workspace {

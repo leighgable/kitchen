@@ -30,6 +30,16 @@ short command:
     /agent spawn scout thinking=high   # one option changed, the rest as last time
     /compact scout default       # the compact.defaults.* compressor
 
+A running agent changes model without a restart: spawn its name again
+with what should change.
+
+    /agent spawn scout model=claude-sonnet-4-5    # same backend, other model
+    /agent spawn scout backend=qwen               # other backend, its default model
+
+The agent keeps its identity, history, grants, watches and queued
+messages; a turn in progress finishes on the old model first (`/stop
+scout` ends it now). The next launch resumes it on the new one.
+
 An option left out of `/agent spawn` comes from that agent's last spawn,
 or for a name not spawned before from `agent.defaults.*`. A new agent's
 history compressor starts as `compact.defaults.*`. The pickers list your
@@ -43,7 +53,7 @@ environment.
 
 ### Local model backend
 
-On linux, in the TUI you can invite agents into a chat with `/agent spawn <nickname> backend=<backend> thinking=<thinking-effort>` and then configure a secondary history compressor agent with `/compact <agent-nickname> backend=<compressor-agent-backend>`. Right now there are backends for anthropic, kimi-coding, qwen, llamacpp, lemonade, and ollama API. I would like to unify the model loading with the Mac app eventually, especially since I think they have hot swapping, which we dont, so maybe this will change.  
+On linux, in the TUI you can invite agents into a chat with `/agent spawn <nickname> backend=<backend> thinking=<thinking-effort>` and then configure a secondary history compressor agent with `/compact <agent-nickname> backend=<compressor-agent-backend>`. Right now there are backends for anthropic, kimi-coding, qwen, llamacpp, lemonade, and ollama API. I would like to unify the model loading with the Mac app eventually.  
 
 Any OpenAI-compatible local server works in place of llama-server: set
 `LLUNG_LLAMA_URL` to its base URL including `/v1` (LM Studio:
