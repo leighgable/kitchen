@@ -7,7 +7,7 @@ use crate::{ClientEvent, ClientCore, PeerRecord, ViewDisposition};
 use libp2p::gossipsub::IdentTopic;
 use libp2p::PeerId;
 use llung_core::identity::being::PresenceMessage;
-use llung_core::network::message::{AttachmentKind, ChatMessage, MessageKind};
+use llung_core::network::message::{ChatMessage, MessageKind};
 use llung_core::network::{NetworkCommand, NetworkEvent};
 use llung_core::protocol::invite::InvitePayload;
 use llung_core::storage::db::Database;
@@ -252,13 +252,15 @@ impl ClientCore {
             );
         }
 
-        // A message image we don't have yet: ask the relay cache. The
-        // render path reads the avatar/media cache; when the bytes land
-        // (handle_image_result) the panel invalidates and shows it.
+        // A message image or document we don't have yet: ask the
+        // relay cache. The render path reads the avatar/media cache;
+        // when the bytes land (handle_image_result) the panel
+        // invalidates and shows an image, and `/save` can write a
+        // document.
         if let MessageKind::Media(attachment) = &msg.kind {
-            if attachment.kind == AttachmentKind::Image
-                && db.get_avatar_cache(&attachment.cid).ok().flatten().is_none()
-            {
+            let carried = llung_core::media::image::BlobKind::of(&attachment.mime_type)
+                .is_some_and(|kind| attachment.size_bytes <= kind.max_bytes() as u64);
+            if carried && db.get_avatar_cache(&attachment.cid).ok().flatten().is_none() {
                 self.fetch_image_from_relays(&attachment.cid);
             }
         }

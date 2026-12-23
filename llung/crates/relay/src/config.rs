@@ -13,15 +13,15 @@ pub struct RelayConfig {
     /// Generate once, back it up: the PeerId is baked into every
     /// client's relay multiaddr.
     pub key_path: PathBuf,
-    /// SQLite image cache (avatars, message images).
+    /// SQLite attachment cache (avatars, message images and documents).
     pub db_path: PathBuf,
-    /// Maximum cached images; oldest-expiring evicted past this.
+    /// Maximum cached entries; oldest-expiring evicted past this.
     pub max_images: usize,
-    /// Total image bytes cached; oldest-expiring evicted past this.
-    /// The count cap alone is not a disk guard once images are MiB-scale
-    /// (4096 × 8 MiB = 32 GiB on a €5 VPS). Default 2 GiB.
+    /// Total bytes cached; oldest-expiring evicted past this. The count
+    /// cap alone is not a disk guard once entries are MiB-scale
+    /// (4096 × 32 MiB = 128 GiB). Default 8 GiB.
     pub max_total_bytes: usize,
-    /// How long a cached image lives without being re-put.
+    /// How long a cached entry lives without being re-put.
     pub image_ttl: Duration,
     /// Circuit relay v2 limits (per server / per peer).
     pub max_reservations: usize,
@@ -112,7 +112,7 @@ impl RelayConfig {
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| dir.join("images.db")),
             max_images: env_usize("LLUNG_RELAY_MAX_IMAGES", 4096),
-            max_total_bytes: env_usize("LLUNG_RELAY_MAX_TOTAL_MB", 2048) * 1024 * 1024,
+            max_total_bytes: env_usize("LLUNG_RELAY_MAX_TOTAL_MB", 8192) * 1024 * 1024,
             image_ttl: env_secs("LLUNG_RELAY_IMAGE_TTL_SECS", 30 * 24 * 3600),
             max_reservations: env_usize("LLUNG_RELAY_MAX_RESERVATIONS", 512),
             max_circuits_per_peer: env_usize("LLUNG_RELAY_MAX_CIRCUITS_PER_PEER", 8),

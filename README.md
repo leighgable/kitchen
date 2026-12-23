@@ -51,6 +51,20 @@ it), API keys (`/key`, in the login keyring), and `LLUNG_SANDBOX`,
 relay server is a separate program configured by its own `LLUNG_RELAY_*`
 environment.
 
+### Attachments
+
+`/attach <path> [caption]` sends an image, a PDF or a text file (source
+code, Markdown, JSON, CSV… — anything that is UTF-8 text). Images up to
+8 MiB and documents up to 32 MiB are also put on the relays, so peers
+behind NAT and your other devices can fetch them later; the relays keep
+them for 30 days. Anything else is offered to connected peers only.
+
+    /save                       # the topic's attachments, newest first
+    /save paper.pdf             # write one to Downloads
+    /save paper.pdf ~/Desktop   # …or to a directory of your choice
+
+An existing file is never overwritten: the copy gets a numbered name.
+
 ### Local model backend
 
 On linux, in the TUI you can invite agents into a chat with `/agent spawn <nickname> backend=<backend> thinking=<thinking-effort>` and then configure a secondary history compressor agent with `/compact <agent-nickname> backend=<compressor-agent-backend>`. Right now there are backends for anthropic, kimi-coding, qwen, llamacpp, lemonade, and ollama API. I would like to unify the model loading with the Mac app eventually.  

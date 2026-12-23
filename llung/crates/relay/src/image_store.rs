@@ -1,15 +1,16 @@
 // crates/relay/src/image_store.rs
 //
-// SQLite-backed image cache for the relay: avatars and message image
-// attachments (≤ MAX_IMAGE_BYTES each, validated by the shared protocol
-// checker before reaching this layer). TTL expiry + a count cap + a
-// total-byte budget keep the €5 VPS disk in check — the count cap alone
-// stops meaning anything once images are MiB-scale.
+// SQLite-backed attachment cache for the relay: avatars, message
+// images and message documents (text files, PDFs), each validated by
+// the shared protocol checker (`validate_put`: kind, size cap, content)
+// before it is written. TTL expiry + a count cap + a total-byte budget
+// keep the VPS disk in check — the count cap alone stops meaning
+// anything once entries are MiB-scale.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use llung_core::media::image::validate_image_put;
+use llung_core::media::image::validate_put;
 use rusqlite::{Connection, params};
 
 pub struct ImageStore {
@@ -65,10 +66,11 @@ impl ImageStore {
             .unwrap_or(0)
     }
 
-    /// Store (or refresh) an image. Validation runs here too — the
-    /// store never trusts its callers. `Err` is the rejection reason.
+    /// Store (or refresh) an image or a document. Validation runs here
+    /// too — the store never trusts its callers. `Err` is the rejection
+    /// reason.
     pub fn put(&mut self, cid: &str, mime: &str, data: &[u8]) -> Result<(), String> {
-        validate_image_put(cid, mime, data)?;
+        validate_put(cid, mime, data)?;
         let expires = Self::now() + self.ttl.as_secs() as i64;
         let old_len = self
             .conn
@@ -144,9 +146,6 @@ impl ImageStore {
     }
 }
 
-// MAX_IMAGE_BYTES (imported) is the protocol-level bound the store
-// enforces via `validate_image_put` before any write.
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,16 +156,32 @@ mod tests {
     }
 
     fn temp_store_budget(max: usize, bytes: usize) -> (ImageStore, PathBuf) {
+        // Tests run in parallel: the clock alone can repeat.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "llung-relay-store-{}-{}.db",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let store = ImageStore::open(&path, max, Duration::from_secs(3600), bytes).unwrap();
         (store, path)
+    }
+
+    #[test]
+    fn documents_are_stored_and_other_types_refused() {
+        let (mut store, path) = temp_store(10);
+        let text = "# notes\n".as_bytes();
+        let pdf = b"%PDF-1.7\n1 0 obj";
+        store.put(&image_cid(text), "text/markdown", text).unwrap();
+        store.put(&image_cid(pdf), "application/pdf", pdf).unwrap();
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.get(&image_cid(pdf)), Some(("application/pdf".to_string(), pdf.to_vec())));
+
+        let zip = b"PK\x03\x04";
+        assert!(store.put(&image_cid(zip), "application/zip", zip).is_err());
+        assert!(store.put(&image_cid(zip), "application/pdf", zip).is_err(), "content must match the type");
+        assert_eq!(store.len(), 2);
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -182,7 +197,7 @@ mod tests {
         assert!(store.get("nope").is_none());
         // Junk is rejected at the store layer too.
         assert!(store.put("bad-cid", "image/png", data).is_err());
-        assert!(store.put(&cid, "text/plain", data).is_err());
+        assert!(store.put(&cid, "application/zip", data).is_err());
         std::fs::remove_file(path).ok();
     }
 

@@ -7,7 +7,7 @@ use crate::spawn::stored_spawn;
 use crate::util::tier_label;
 use crate::{ClientCore, ClientEvent, ViewDisposition};
 use libp2p::{PeerId, gossipsub::IdentTopic};
-use llung_core::network::message::{Attachment, AttachmentKind, ChatMessage, MessageKind};
+use llung_core::network::message::{Attachment, ChatMessage, MessageKind};
 use llung_core::identity::crypto::encrypt_to_public_key;
 use llung_core::network::NetworkCommand;
 use llung_core::protocol::invite::InvitePayload;
@@ -206,19 +206,23 @@ impl ClientCore {
         if let Some(tx) = &self.cmd_tx {
             tx.send(NetworkCommand::ProvideMediaCid { cid: cid.clone() })
                 .await?;
-            // Images within the transfer cap (MAX_IMAGE_BYTES) also go
-            // into the relay caches, so peers behind NATs and your
+            // Images and documents the transfer protocol carries also
+            // go into the relay caches, so peers behind NATs and your
             // other devices can fetch them later.
             let mime = attachment.mime_type.clone();
-            if attachment.kind == AttachmentKind::Image
-                && bytes.len() <= llung_core::media::image::MAX_IMAGE_BYTES
-            {
-                tx.send(NetworkCommand::PublishImage {
-                    cid: cid.clone(),
-                    mime_type: mime,
-                    data: bytes.clone(),
-                })
-                .await?;
+            match llung_core::media::image::validate_put(&cid, &mime, &bytes) {
+                Ok(()) => {
+                    tx.send(NetworkCommand::PublishImage {
+                        cid: cid.clone(),
+                        mime_type: mime,
+                        data: bytes.clone(),
+                    })
+                    .await?;
+                }
+                Err(reason) => self.notice(format!(
+                    "{} is not kept on the relays ({reason}): only peers connected now can fetch it",
+                    attachment.filename
+                )),
             }
         }
 
@@ -261,6 +265,76 @@ impl ClientCore {
 
     /// `/key list`: which providers have a stored key (env override not
     /// visible to the keyring — mentioned for completeness).
+    /// The attachments of the current topic, newest first.
+    fn topic_attachments(&self, db: &Database) -> Vec<Attachment> {
+        let mut found: Vec<Attachment> = db
+            .load_messages_for_topic(&self.current_topic)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|msg| match msg.kind {
+                MessageKind::Media(attachment) => Some(attachment),
+                _ => msg.attachment,
+            })
+            .collect();
+        found.reverse();
+        found
+    }
+
+    /// `/save`: without a name, list the current topic's attachments;
+    /// with one, write that attachment to `<directory>` (default: the
+    /// downloads directory). The name is a file name or the start of a
+    /// content id; the newest match is saved. A file already there is
+    /// kept: the copy gets a numbered name. An attachment that is not
+    /// on this device yet is requested from the relays instead.
+    pub fn save_attachment(&mut self, db: &Database, args: &str) {
+        let attachments = self.topic_attachments(db);
+        let (name, dir) = split_save_args(args);
+        if name.is_empty() {
+            if attachments.is_empty() {
+                self.notice(format!("no attachments in #{}", self.current_topic));
+                return;
+            }
+            self.notice(format!("Attachments in #{} (newest first):", self.current_topic));
+            for a in attachments.iter().take(20) {
+                let here = db.get_avatar_cache(&a.cid).ok().flatten().is_some();
+                self.notice(format!(
+                    "  {} · {} · {}{}",
+                    a.filename,
+                    human_size(a.size_bytes),
+                    &a.cid[..a.cid.len().min(12)],
+                    if here { "" } else { " · not fetched yet" }
+                ));
+            }
+            self.notice("  /save <file name | id> [directory] writes one to disk");
+            return;
+        }
+        let wanted = attachments
+            .iter()
+            .find(|a| a.filename == name || (name.len() >= 6 && a.cid.starts_with(&name)));
+        let Some(attachment) = wanted else {
+            self.notice(format!("no attachment named '{name}' in #{} — /save lists them", self.current_topic));
+            return;
+        };
+        let Some(bytes) = db.get_avatar_cache(&attachment.cid).ok().flatten() else {
+            self.fetch_image_from_relays(&attachment.cid);
+            self.notice(format!(
+                "{} is not on this device yet — asking the relays; /save it again in a moment",
+                attachment.filename
+            ));
+            return;
+        };
+        let dir = match dir {
+            Some(dir) => std::path::PathBuf::from(shellexpand::tilde(&dir).as_ref()),
+            None => dirs::download_dir()
+                .or_else(dirs::document_dir)
+                .unwrap_or_else(|| llung_core::identity::session::data_dir().join("downloads")),
+        };
+        match write_unique(&dir, &attachment.filename, &bytes) {
+            Ok(path) => self.notice(format!("✓ saved {} ({})", path.display(), human_size(bytes.len() as u64))),
+            Err(e) => self.notice(format!("✗ could not save {}: {e}", attachment.filename)),
+        }
+    }
+
     /// `/key list`: which providers have a stored key (env override not
     /// visible to the keyring — mentioned for completeness).
     pub async fn key_list_lines(&mut self) -> Vec<String> {
@@ -494,6 +568,59 @@ impl ClientCore {
     }
 }
 
+/// `/save` arguments: the attachment's name (quotes dropped) and the
+/// directory after it, if any.
+fn split_save_args(args: &str) -> (String, Option<String>) {
+    let args = args.trim();
+    let (name, rest) = match args.strip_prefix('"').and_then(|quoted| quoted.split_once('"')) {
+        Some((name, rest)) => (name, rest),
+        None => args.split_once(char::is_whitespace).unwrap_or((args, "")),
+    };
+    let dir = rest.trim().trim_matches('"');
+    (name.to_string(), (!dir.is_empty()).then(|| dir.to_string()))
+}
+
+/// 950 -> "950 B", 3456 -> "3.4 KiB", 5 MiB -> "5.0 MiB".
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b < 1024 => format!("{b} B"),
+        b if b < 1024 * 1024 => format!("{:.1} KiB", b as f64 / 1024.0),
+        b => format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)),
+    }
+}
+
+/// Write `bytes` into `dir` (created if missing) under the last path
+/// component of `filename`, or under `attachment` when that is not a
+/// plain file name. A file already there is left alone: ` (1)`, ` (2)`…
+/// goes before the extension. Returns the path written.
+fn write_unique(dir: &std::path::Path, filename: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    // The name comes from the sender: keep the file name only.
+    let name = std::path::Path::new(filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .unwrap_or("attachment");
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for n in 0..1000 {
+        let candidate = if n == 0 { name.to_string() } else { format!("{stem} ({n}){ext}") };
+        let path = dir.join(candidate);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(format!("{} already holds 1000 copies of {name}", dir.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +760,40 @@ mod tests {
         assert_eq!(core.current_topic, "plots2");
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn save_arguments_split_into_name_and_directory() {
+        assert_eq!(split_save_args(""), (String::new(), None));
+        assert_eq!(split_save_args(" paper.pdf "), ("paper.pdf".into(), None));
+        assert_eq!(split_save_args("paper.pdf ~/Desktop"), ("paper.pdf".into(), Some("~/Desktop".into())));
+        assert_eq!(
+            split_save_args("\"my notes.md\" \"/tmp/out dir\""),
+            ("my notes.md".into(), Some("/tmp/out dir".into()))
+        );
+    }
+
+    #[test]
+    fn saved_files_never_overwrite_or_leave_the_directory() {
+        let dir = std::env::temp_dir().join(format!("llung-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = write_unique(&dir, "paper.pdf", b"one").unwrap();
+        let second = write_unique(&dir, "paper.pdf", b"two").unwrap();
+        assert_eq!(first, dir.join("paper.pdf"));
+        assert_eq!(second, dir.join("paper (1).pdf"));
+        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        // A sender's path stays inside the directory.
+        assert_eq!(write_unique(&dir, "../../etc/passwd", b"x").unwrap(), dir.join("passwd"));
+        assert_eq!(write_unique(&dir, "..", b"x").unwrap(), dir.join("attachment"));
+        assert_eq!(write_unique(&dir, "Makefile", b"x").unwrap(), dir.join("Makefile"));
+        assert_eq!(write_unique(&dir, "Makefile", b"x").unwrap(), dir.join("Makefile (1)"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sizes_read_in_binary_units() {
+        assert_eq!(human_size(950), "950 B");
+        assert_eq!(human_size(3456), "3.4 KiB");
+        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MiB");
     }
 }

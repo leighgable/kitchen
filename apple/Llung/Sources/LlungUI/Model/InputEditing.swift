@@ -30,6 +30,12 @@ public enum InputEditing {
         path.contains(" ") ? "/attach \"\(path)\"" : "/attach \(path)"
     }
 
+    /// The `/save` line that writes the attachment with content id
+    /// `cid` to disk.
+    public static func saveLine(cid: String) -> String {
+        "/save \(cid.prefix(16))"
+    }
+
     /// The `/agent spawn` option terms for a spawn form. Empty values
     /// are left out.
     public static func spawnTerms(backend: String, model: String, thinking: String, save: Bool) -> [String] {

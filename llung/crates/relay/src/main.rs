@@ -5,8 +5,9 @@
 // - Circuit Relay v2: NAT'd peers reserve slots here and tunnel traffic
 //   until DCUtR hole punching connects them directly.
 // - Kademlia server mode: a stable DHT peer for discovery.
-// - Image cache (`/llung/img/1.0.0`): lightweight avatars and message
-//   image attachments, validated puts, TTL + count caps, SQLite-backed.
+// - Attachment cache (`/llung/img/1.0.0`): avatars, message images and
+//   message documents (text files, PDFs); validated puts, TTL + count +
+//   total-size caps, SQLite-backed.
 // - Persistent identity: the PeerId MUST stay stable, so wrap the key
 //   file into your backup/monitoring.
 //
@@ -158,7 +159,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     StreamProtocol::new(llung_core::media::image::IMAGE_PROTOCOL),
                     ProtocolSupport::Full,
                 )],
-                ReqResConfig::default().with_request_timeout(Duration::from_secs(30)),
+                ReqResConfig::default()
+                    .with_request_timeout(llung_core::media::image::IMAGE_REQUEST_TIMEOUT),
             );
 
             Ok(RelayServerBehaviour {

@@ -804,7 +804,9 @@ impl ClientCore {
                     responder: respond,
                 })
                 .await;
-            let result = tokio::time::timeout(std::time::Duration::from_secs(35), rx)
+            // A little longer than the transfer itself may take.
+            let wait = llung_core::media::image::IMAGE_REQUEST_TIMEOUT + std::time::Duration::from_secs(5);
+            let result = tokio::time::timeout(wait, rx)
                 .await
                 .ok()
                 .and_then(|r| r.ok())

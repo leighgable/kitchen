@@ -14,6 +14,8 @@ use crate::commands::{
 use crate::{ClientCore, ClientEvent};
 use llung_core::storage::db::Database;
 
+const ATTACH_USAGE: &str = "Usage: /attach <path> [caption] — an image, a PDF or a text file";
+
 /// A sidebar the frontend can toggle (TUI only; other frontends report
 /// it as unavailable).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -147,6 +149,7 @@ impl ClientCore {
                     }
                 }
             }
+            "/save" => self.save_attachment(db, args),
             "/plot" => {
                 // /plot <path> [kind=scatter] [x=col] [y=col] [z=col] [bins=N]
                 match self.prepare_plot(args) {
@@ -308,7 +311,7 @@ impl ClientCore {
                     },
                 )
             } else {
-                return (Some("Usage: /attach <path> [caption]".into()), None);
+                return (Some(ATTACH_USAGE.into()), None);
             }
         } else {
             let mut parts = args.splitn(2, ' ');
@@ -318,7 +321,7 @@ impl ClientCore {
         };
 
         if path_str.is_empty() {
-            return (Some("Usage: /attach <path> [caption]".into()), None);
+            return (Some(ATTACH_USAGE.into()), None);
         }
         (None, Some((path_str, caption)))
     }
@@ -368,11 +371,11 @@ mod tests {
         );
 
         let (err, ok) = ClientCore::parse_attach_args("\"/tmp/unterminated.png");
-        assert_eq!(err.as_deref(), Some("Usage: /attach <path> [caption]"));
+        assert_eq!(err.as_deref(), Some(ATTACH_USAGE));
         assert!(ok.is_none());
 
         let (err, ok) = ClientCore::parse_attach_args("");
-        assert_eq!(err.as_deref(), Some("Usage: /attach <path> [caption]"));
+        assert_eq!(err.as_deref(), Some(ATTACH_USAGE));
         assert!(ok.is_none());
     }
 

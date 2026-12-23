@@ -72,7 +72,7 @@ struct InputBar: View {
             }
         }
         #endif
-        .fileImporter(isPresented: $attaching, allowedContentTypes: [.image]) { result in
+        .fileImporter(isPresented: $attaching, allowedContentTypes: [.image, .pdf, .text]) { result in
             if case let .success(url) = result {
                 model.attach(path: pickedPath(url))
             }
@@ -94,18 +94,18 @@ struct InputBar: View {
                 Label("Files", systemImage: "folder")
             }
         } label: {
-            Label("Attach Image", systemImage: "paperclip")
+            Label("Attach File", systemImage: "paperclip")
                 .labelStyle(.iconOnly)
         }
         #else
         Button {
             attaching = true
         } label: {
-            Label("Attach Image", systemImage: "paperclip")
+            Label("Attach File", systemImage: "paperclip")
                 .labelStyle(.iconOnly)
         }
         .buttonStyle(.borderless)
-        .help("Send an image")
+        .help("Send an image, a PDF or a text file")
         #endif
     }
 

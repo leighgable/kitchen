@@ -131,8 +131,10 @@ struct StreamView: View {
     }
 }
 
-/// An attachment: images inline, other files as a labelled chip.
+/// An attachment: images inline, other files as a labelled chip with a
+/// button that saves the file (`/save`).
 struct AttachmentView: View {
+    @Environment(AppModel.self) private var model
     let attachment: AttachmentDto
     let caption: String
 
@@ -143,10 +145,20 @@ struct AttachmentView: View {
                     .frame(maxWidth: 420, maxHeight: 420, alignment: .leading)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             } else {
-                Label(
-                    "\(attachment.filename) · \(ByteCountFormatter.string(fromByteCount: Int64(attachment.sizeBytes), countStyle: .file))",
-                    systemImage: "doc"
-                )
+                HStack(spacing: 10) {
+                    Label(
+                        "\(attachment.filename) · \(ByteCountFormatter.string(fromByteCount: Int64(attachment.sizeBytes), countStyle: .file))",
+                        systemImage: "doc"
+                    )
+                    Button {
+                        model.submit(InputEditing.saveLine(cid: attachment.cid))
+                    } label: {
+                        Label("Save", systemImage: "arrow.down.circle")
+                            .labelStyle(.iconOnly)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Save a copy")
+                }
                 .padding(8)
                 .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
             }
