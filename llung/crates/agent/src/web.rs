@@ -91,7 +91,7 @@ struct Policy {
 impl Policy {
     fn from_env() -> Self {
         Self {
-            allow: parse_allow(&std::env::var("LLUNG_FETCH_ALLOW").unwrap_or_default()),
+            allow: crate::settings::fetch_allow(),
             allow_var: "LLUNG_FETCH_ALLOW",
             ..Default::default()
         }
@@ -101,9 +101,7 @@ impl Policy {
     /// default [`DEFAULT_DOWNLOAD_ALLOW`]), so a standing web_download
     /// grant stays bounded to dataset/weight hosts.
     fn download_from_env() -> Self {
-        let raw = std::env::var("LLUNG_DOWNLOAD_ALLOW")
-            .unwrap_or_else(|_| DEFAULT_DOWNLOAD_ALLOW.to_string());
-        let allow = parse_allow(&raw);
+        let allow = crate::settings::download_allow();
         Self {
             // `*` = any public host (an empty list means "no allowlist").
             allow: if allow.iter().any(|h| h == "*") { Vec::new() } else { allow },

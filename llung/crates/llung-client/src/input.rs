@@ -202,6 +202,15 @@ impl ClientCore {
                 }
                 Ok(Some(change)) => self.runtime_change(change),
             },
+            "/web" => match crate::commands::parse_web_command(name, args) {
+                Err(usage) => self.notice(usage),
+                Ok(None) => {
+                    for line in self.runtime_show() {
+                        self.notice(line);
+                    }
+                }
+                Ok(Some(change)) => self.runtime_change(change),
+            },
             "/key" => match parse_key_command(args.trim()) {
                 Err(usage) => self.notice(usage),
                 Ok(KeyCommand::List) => {

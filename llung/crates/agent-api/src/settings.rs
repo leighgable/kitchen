@@ -1,6 +1,6 @@
 //! Operator changes to the machine-local runtime settings.
 
-/// A requested change (`/modelserver`, `/interpreters`). `None` resets
+/// A requested change (`/modelserver`, `/interpreters`, `/web`). `None` resets
 /// a value to its environment variable or default.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -16,6 +16,10 @@ pub enum Change {
     /// A venv, a `bin` directory or an interpreter binary.
     AddInterpreter(String),
     RemoveInterpreter(String),
+    /// Replace the fetch allowlist (hosts suffix-matched; `*` = any public host).
+    FetchAllow(Vec<String>),
+    /// Replace the download allowlist (hosts suffix-matched; `*` = any public host).
+    DownloadAllow(Vec<String>),
 }
 
 /// Where a model-server value in force comes from.
@@ -55,6 +59,10 @@ pub struct View {
     pub tool_protocol: Value,
     /// Per-evaluation wall-clock cap as it resolves now.
     pub timeout: Value,
+    /// Fetch allowlist as it resolves now (hosts suffix-matched; `*` = any public host).
+    pub fetch_allow: Value,
+    /// Download allowlist as it resolves now (hosts suffix-matched; `*` = any public host).
+    pub download_allow: Value,
     pub interpreter_dirs: Vec<InterpreterDir>,
     /// Problem reading the saved settings file, if any.
     pub load_error: Option<String>,

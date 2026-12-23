@@ -106,6 +106,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/modelserver", "the local model server"),
     ("/interpreters", "interpreter directories"),
     ("/timeout", "evaluation timeout"),
+    ("/web", "fetch & download web resources"),
     ("/attach", "send an image"),
     ("/plot", "plot a CSV file"),
     ("/branch", "navigate the chat tree"),

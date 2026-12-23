@@ -41,6 +41,10 @@ pub struct Saved {
     pub timeout_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interpreter_dirs: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fetch_allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub download_allow: Vec<String>,
 }
 
 impl Saved {
@@ -151,6 +155,22 @@ impl Saved {
                 let dir = self.interpreter_dirs.remove(index);
                 format!("interpreter directory removed: {}", dir.display())
             }
+            Change::FetchAllow(list) => {
+                self.fetch_allow = list.clone();
+                if list.is_empty() {
+                    "fetch allowlist: cleared".to_string()
+                } else {
+                    format!("fetch allowlist: {}", list.join(","))
+                }
+            }
+            Change::DownloadAllow(list) => {
+                self.download_allow = list.clone();
+                if list.is_empty() {
+                    "download allowlist: cleared".to_string()
+                } else {
+                    format!("download allowlist: {}", list.join(","))
+                }
+            }
         };
         Ok(((*self != before).then_some(line), warnings))
     }
@@ -183,6 +203,14 @@ fn normalize_url(raw: &str) -> Result<String, String> {
 fn absolutize(raw: &str, base: &Path) -> PathBuf {
     let p = PathBuf::from(shellexpand::tilde(raw.trim()).as_ref());
     if p.is_absolute() { p } else { base.join(p) }
+}
+
+/// Split comma-separated hosts, trim, lowercase, strip leading dot.
+fn parse_allow(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect()
 }
 
 fn holds_interpreter(dir: &Path) -> bool {
@@ -296,6 +324,24 @@ pub fn timeout_secs() -> Option<u64> {
         .or(saved().timeout_secs)
 }
 
+/// Fetch allowlist (hosts suffix-matched; `*` = any public host).
+/// Environment `LLUNG_FETCH_ALLOW` (comma-separated) overrides saved.
+pub fn fetch_allow() -> Vec<String> {
+    parse_allow(&std::env::var("LLUNG_FETCH_ALLOW").unwrap_or_default())
+        .into_iter()
+        .chain(saved().fetch_allow.clone())
+        .collect()
+}
+
+/// Download allowlist (hosts suffix-matched; `*` = any public host).
+/// Environment `LLUNG_DOWNLOAD_ALLOW` (comma-separated) overrides saved.
+pub fn download_allow() -> Vec<String> {
+    parse_allow(&std::env::var("LLUNG_DOWNLOAD_ALLOW").unwrap_or_default())
+        .into_iter()
+        .chain(saved().download_allow.clone())
+        .collect()
+}
+
 /// Saved directories searched for interpreters before PATH.
 pub fn interpreter_dirs() -> Vec<PathBuf> {
     saved().interpreter_dirs
@@ -322,6 +368,14 @@ pub fn view() -> View {
         timeout: {
             let saved = st.saved.timeout_secs.map(|s| s.to_string());
             value(TIMEOUT_VAR, &saved, "per interpreter: 120s repl · 900s gpu:torch · 600s cad".into())
+        },
+        fetch_allow: {
+            let saved = (!st.saved.fetch_allow.is_empty()).then_some(st.saved.fetch_allow.join(","));
+            value("LLUNG_FETCH_ALLOW", &saved, "any public host".into())
+        },
+        download_allow: {
+            let saved = (!st.saved.download_allow.is_empty()).then_some(st.saved.download_allow.join(","));
+            value("LLUNG_DOWNLOAD_ALLOW", &saved, "any public host".into())
         },
         interpreter_dirs: st
             .saved
@@ -350,6 +404,8 @@ pub fn describe() -> Vec<String> {
         describe_value("model         ", &view.model),
         describe_value("tool protocol ", &view.tool_protocol),
         describe_value("eval timeout  ", &view.timeout),
+        describe_value("fetch allow   ", &view.fetch_allow),
+        describe_value("download allow", &view.download_allow),
     ];
     if view.interpreter_dirs.is_empty() {
         lines.push("interpreters  found on PATH  (default)".into());
@@ -527,6 +583,8 @@ mod tests {
             tool_protocol: Some("xml".into()),
             timeout_secs: Some(3600),
             interpreter_dirs: vec![PathBuf::from("/venv/bin")],
+            fetch_allow: vec!["github.com".into()],
+            download_allow: vec!["huggingface.co".into()],
         };
         saved.save(&path).unwrap();
         assert_eq!(Saved::load(&path).unwrap(), saved);

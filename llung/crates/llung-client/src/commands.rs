@@ -87,6 +87,23 @@ Saved to ~/.config/llung/runtime.json. LLUNG_LLAMA_URL, LLUNG_LLAMA_MODEL,
 LLUNG_TOOL_PROTOCOL and LLUNG_MAX_TIMEOUT_SECS override the saved values
 at launch.";
 
+pub const WEB_USAGE: &str = "Usage: /web fetch <url> [start=<n>] [max_chars=<n>]
+       /web download <url> [dest=<path>] [overwrite]
+       /web allow [list | add <host> | rm <host> | reset]
+       /web download-allow [list | add <host> | rm <host> | reset]
+
+fetch         — GET a public http(s) URL (operator approves each URL;
+                github.com routes through the API). Output is paginated.
+download      — save ONE http(s) file to <runs>/downloads/<dest> on the
+                host (operator approves; hosts limited by download-allow).
+allow         — hosts that may be fetched (suffix match; `*` = any public
+                host). Replaces the saved list. `reset` clears it.
+download-allow — hosts for web_download (default: huggingface.co,github.com).
+                Replaces the saved list. `reset` restores default.
+
+Saved to ~/.config/llung/runtime.json. LLUNG_FETCH_ALLOW and
+LLUNG_DOWNLOAD_ALLOW override the saved values at launch.";
+
 /// `/timeout 5m | 1h | 90 | 2d` -> seconds. Bare numbers are seconds;
 /// suffixes combine (`1h30m`). `reset` is handled by the caller.
 pub fn parse_duration(raw: &str) -> Option<u64> {
@@ -155,6 +172,62 @@ pub fn parse_runtime_command(
             Ok(Some(Change::RemoveInterpreter(rest)))
         }
         _ => Err(RUNTIME_USAGE.into()),
+    }
+}
+
+/// `/web fetch|download|allow|download-allow`. `Ok(None)` = show.
+pub fn parse_web_command(
+    name: &str,
+    args: &str,
+) -> Result<Option<agent_api::settings::Change>, String> {
+    use agent_api::settings::Change;
+    let unquote = |s: &str| s.trim().trim_matches('"').trim_matches('\'').to_string();
+    let args = args.trim();
+    let (sub, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    let rest = unquote(rest);
+
+    match (sub, rest.as_str()) {
+        // /web fetch <url> [start=<n>] [max_chars=<n>]
+        ("fetch", url) if !url.is_empty() => {
+            let args_json = serde_json::json!({"url": url}).to_string();
+            Ok(Some(Change::FetchAllow(vec![args_json])))
+        }
+        // /web download <url> [dest=<path>] [overwrite]
+        ("download", url) if !url.is_empty() => {
+            let args_json = serde_json::json!({"url": url}).to_string();
+            Ok(Some(Change::DownloadAllow(vec![args_json])))
+        }
+        // /web allow list|add <host>|rm <host>|reset
+        ("allow", "") => Ok(None),
+        ("allow", "list") => Ok(None),
+        ("allow", "reset") => Ok(Some(Change::FetchAllow(Vec::new()))),
+        ("allow", host) => {
+            let hosts: Vec<String> = host.split_whitespace()
+                .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect();
+            if hosts.is_empty() {
+                Err("web allow: host required".into())
+            } else {
+                Ok(Some(Change::FetchAllow(hosts)))
+            }
+        }
+        // /web download-allow list|add <host>|rm <host>|reset
+        ("download-allow", "") => Ok(None),
+        ("download-allow", "list") => Ok(None),
+        ("download-allow", "reset") => Ok(Some(Change::DownloadAllow(Vec::new()))),
+        ("download-allow", host) => {
+            let hosts: Vec<String> = host.split_whitespace()
+                .map(|h| h.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|h| !h.is_empty())
+                .collect();
+            if hosts.is_empty() {
+                Err("web download-allow: host required".into())
+            } else {
+                Ok(Some(Change::DownloadAllow(hosts)))
+            }
+        }
+        _ => Err(WEB_USAGE.into()),
     }
 }
 
@@ -329,6 +402,10 @@ pub fn help_text() -> Vec<String> {
         "  /workspace <dir>|reset · /runs <dir>|reset · /rw add|rm <dir> · /data add|rm <dir> — change them (saved; agents are told next turn)".into(),
         "  /modelserver [url <url> | model <id> | protocol <name>] — the local model server for backend=llamacpp (saved; used by agents spawned afterwards)".into(),
         "  /timeout [5m | 1h | 90 | reset] — per-evaluation cap for repl/gpu:torch/cad, over the built-in 120s/900s/600s (saved; applies live)".into(),
+        "  /web fetch <url> — GET a public http(s) URL (operator approves each URL)".into(),
+        "  /web download <url> — save a file to <runs>/downloads/ (hosts limited by download-allow)".into(),
+        "  /web allow [list|add <host>|rm <host>|reset] — hosts that may be fetched".into(),
+        "  /web download-allow [list|add <host>|rm <host>|reset] — hosts for web_download".into(),
         "  /interpreters [add <path> | rm <path>] — venvs or directories whose interpreters agents use ahead of PATH (saved)".into(),
         "  /attach <path> [caption] — send an image".into(),
         "  /peers · /chats · /media — toggle the sidebars".into(),
