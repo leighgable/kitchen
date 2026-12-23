@@ -27,6 +27,18 @@ final class InputEditingTests: XCTestCase {
         )
     }
 
+    func testListCommandsOfferTheirSubcommands() throws {
+        for command in ["/rw", "/data", "/interpreters"] {
+            let line = "\(command) "
+            let picker = try XCTUnwrap(completions(text: line, cursor: UInt32(line.utf8.count)))
+            XCTAssertEqual(picker.items.map(\.label), ["add", "rm", "list"], command)
+            XCTAssertFalse(picker.enterAccepts, "Return sends the bare command")
+            let add = try XCTUnwrap(picker.items.first)
+            XCTAssertTrue(add.keepOpen)
+            XCTAssertEqual(InputEditing.accepting(add, of: picker, in: line), "\(command) add ")
+        }
+    }
+
     func testAttachLineQuotesPathsWithSpaces() {
         XCTAssertEqual(InputEditing.attachLine(path: "/tmp/a.png"), "/attach /tmp/a.png")
         XCTAssertEqual(InputEditing.attachLine(path: "/tmp/my pic.png"), "/attach \"/tmp/my pic.png\"")

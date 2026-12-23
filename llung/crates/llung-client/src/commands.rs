@@ -47,8 +47,8 @@ pub fn parse_key_command(args: &str) -> Result<KeyCommand, String> {
 }
 
 pub const PLACES_USAGE: &str = "\
-Usage: /places | /workspace [<dir> | reset] | /runs [<dir> | reset] | /rw [add <dir> | rm <dir>]
-       | /data [add <dir> | rm <dir>]
+Usage: /places [list] | /workspace [<dir> | reset] | /runs [<dir> | reset]
+       | /rw [add <dir> | rm <dir> | list] | /data [add <dir> | rm <dir> | list]
 
 workspace — the code agents read (writes need your approval); default:
             the launch directory
@@ -231,7 +231,7 @@ pub fn parse_web_command(
     }
 }
 
-/// `/places`, `/workspace`, `/runs`, `/data`. `Ok(None)` = show.
+/// `/places`, `/workspace`, `/runs`, `/rw`, `/data`. `Ok(None)` = show.
 pub fn parse_places_command(
     name: &str,
     args: &str,
@@ -242,7 +242,7 @@ pub fn parse_places_command(
     let unquote = |s: &str| s.trim().trim_matches('"').trim_matches('\'').to_string();
     let args = args.trim();
     match name {
-        "/places" if args.is_empty() => Ok(None),
+        "/places" if matches!(args, "" | "list") => Ok(None),
         "/workspace" | "/runs" => {
             let value = match args {
                 "" => return Ok(None),
@@ -398,7 +398,7 @@ pub fn help_text() -> Vec<String> {
         "  /grant pending — show the permission prompt queue".into(),
         "  /key list — API keys per provider · /key set <provider> — store one (hidden input, login keyring) · /key delete <provider>".into(),
         "  /plot <csv-path> [kind=scatter|histogram|cdf] [x=col] [y=col] [z=col] — run plot_device on a file yourself".into(),
-        "  /places — where agents work: workspace (code), runs (writable scratch: checkpoints, plots), data (read-only)".into(),
+        "  /places [list] — where agents work: workspace (code), runs (writable scratch: checkpoints, plots), rw (extra writable), data (read-only), and the file they are saved in".into(),
         "  /workspace <dir>|reset · /runs <dir>|reset · /rw add|rm <dir> · /data add|rm <dir> — change them (saved; agents are told next turn)".into(),
         "  /modelserver [url <url> | model <id> | protocol <name>] — the local model server for backend=llamacpp (saved; used by agents spawned afterwards)".into(),
         "  /timeout [5m | 1h | 90 | reset] — per-evaluation cap for repl/gpu:torch/cad, over the built-in 120s/900s/600s (saved; applies live)".into(),
@@ -455,6 +455,8 @@ mod tests {
             use agent_api::places::Change;
             let p = |n: &str, a: &str| format!("{:?}", parse_places_command(n, a));
             assert_eq!(p("/places", ""), "Ok(None)");
+            assert_eq!(p("/places", "list"), "Ok(None)");
+            assert_eq!(p("/rw", "list"), "Ok(None)");
             assert!(p("/places", "x").starts_with("Err"));
             assert_eq!(p("/workspace", ""), "Ok(None)");
             assert_eq!(p("/workspace", "reset"), format!("{:?}", Ok::<_, String>(Some(Change::Workspace(None)))));

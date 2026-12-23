@@ -76,12 +76,26 @@ pub fn for_input_with_peers(
     dismissed_for: &str,
     peers: &[(String, String, Option<bool>)],
 ) -> Option<Completion> {
+    for_input_in(text, cursor, dismissed_for, peers, &crate::local::listed_dirs)
+}
+
+/// [`for_input_with_peers`] with the source of the `rm` candidates
+/// given: `listed(command)` returns the `(path, annotation)` pairs
+/// `/rw`, `/data` or `/interpreters` currently lists.
+fn for_input_in(
+    text: &str,
+    cursor: usize,
+    dismissed_for: &str,
+    peers: &[(String, String, Option<bool>)],
+    listed: &dyn Fn(&str) -> Vec<(String, String)>,
+) -> Option<Completion> {
     if text == dismissed_for || text.trim().is_empty() {
         return None;
     }
     let (start, end) = token_span(text, cursor);
     let token = &text[start..end];
     file_completion(text, token, start, end)
+        .or_else(|| list_command_completion(text, token, start, end, listed))
         .or_else(|| invite_completion(text, token, start, end, peers))
         .or_else(|| spawn_completion(text, token, start, end))
         .or_else(|| compact_completion(text, token, start, end))
@@ -208,14 +222,21 @@ fn token_span(text: &str, cursor: usize) -> (usize, usize) {
 
 fn file_completion(text: &str, token: &str, start: usize, end: usize) -> Option<Completion> {
     let mention = token.starts_with('@');
-    let command = text.split(' ').next().unwrap_or("");
-    let token_idx = text[..start].split(' ').filter(|t| !t.is_empty()).count();
+    let mut before = text[..start].split(' ').filter(|t| !t.is_empty());
+    let command = before.next().unwrap_or("");
+    let sub = before.next();
+    let token_idx = sub.map_or(1, |_| 2 + before.count());
+    // `add <path>` of the directory-list commands.
+    let adding = token_idx == 2 && sub == Some("add");
     let command_path = (matches!(command, "/attach" | "/plot" | "/workspace" | "/runs")
         && token_idx == 1)
-        || (matches!(command, "/data" | "/rw" | "/interpreters") && token_idx == 2);
+        || (matches!(command, "/data" | "/rw" | "/interpreters") && adding);
     if !mention && !command_path {
         return None;
     }
+    // These arguments name a directory: files are not offered.
+    let dirs_only = !mention
+        && (matches!(command, "/workspace" | "/runs") || matches!(command, "/data" | "/rw"));
 
     let quoted = token.starts_with('"') || (command_path && token.starts_with('"'));
     let raw = token
@@ -239,10 +260,18 @@ fn file_completion(text: &str, token: &str, start: usize, end: usize) -> Option<
     };
     let title = if mention {
         format!("mention · {display_dir}")
+    } else if adding {
+        format!("{command} add · {display_dir}")
     } else {
         format!("{command} · {display_dir}")
     };
-    list_dir(&lookup_dir, &display_dir, frag, prefix, title, start, end)
+    let mut picker = list_dir(&lookup_dir, &display_dir, frag, prefix, title, dirs_only, start, end)?;
+    // A typed directory is already a complete argument: its entries are
+    // a suggestion and Enter submits the line.
+    if dirs_only && frag.is_empty() && !raw.is_empty() {
+        picker.enter_accepts = false;
+    }
+    Some(picker)
 }
 
 /// File picker for a form field that holds nothing but a path (the
@@ -281,11 +310,13 @@ pub fn for_path_field(text: &str) -> Option<Completion> {
     } else {
         title
     };
-    list_dir(&lookup_dir, &display_dir, frag, "", title, 0, text.len())
+    list_dir(&lookup_dir, &display_dir, frag, "", title, false, 0, text.len())
 }
 
 /// List one directory and build the picker for it. Shared by the
-/// chat-input token completion and the bare-path form field.
+/// chat-input token completion and the bare-path form field. With
+/// `dirs_only`, files are left out. A symlink counts as what it points
+/// at.
 #[allow(clippy::too_many_arguments)]
 fn list_dir(
     lookup_dir: &str,
@@ -293,6 +324,7 @@ fn list_dir(
     frag: &str,
     prefix: &str,
     title: String,
+    dirs_only: bool,
     start: usize,
     end: usize,
 ) -> Option<Completion> {
@@ -314,12 +346,12 @@ fn list_dir(
         let Some(score) = fuzzy(&name, frag) else {
             continue;
         };
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let size = if is_dir {
-            0
-        } else {
-            entry.metadata().map(|m| m.len()).unwrap_or(0)
-        };
+        let meta = std::fs::metadata(entry.path()).ok();
+        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+        if dirs_only && !is_dir {
+            continue;
+        }
+        let size = if is_dir { 0 } else { meta.map(|m| m.len()).unwrap_or(0) };
         scored.push((score, is_dir, size, name));
         if scored.len() >= SCAN_CAP {
             break;
@@ -408,6 +440,88 @@ fn human_size(n: u64) -> String {
         format!("{:.1}kB", n as f64 / 1_000.0)
     } else {
         format!("{:.1}MB", n as f64 / 1_000_000.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// /rw, /data, /interpreters: the subcommand, then for `rm` the listed
+// directories. (`add <path>` is file completion.)
+// ---------------------------------------------------------------------------
+
+/// `(subcommand, annotation, takes a path)`.
+const LIST_SUBCOMMANDS: &[(&str, &str, bool)] = &[
+    ("add", "add a directory", true),
+    ("rm", "remove a listed directory", true),
+    ("list", "show the current ones", false),
+];
+
+fn list_command_completion(
+    text: &str,
+    token: &str,
+    start: usize,
+    end: usize,
+    listed: &dyn Fn(&str) -> Vec<(String, String)>,
+) -> Option<Completion> {
+    let mut before = text[..start].split(' ').filter(|t| !t.is_empty());
+    let command = before.next()?;
+    if !matches!(command, "/rw" | "/data" | "/interpreters") {
+        return None;
+    }
+    let sub = before.next();
+    if before.next().is_some() {
+        return None;
+    }
+    match sub {
+        // Subcommand position. Accepting `add` or `rm` opens its path
+        // list; `list` is finished.
+        None => {
+            let items: Vec<Item> = LIST_SUBCOMMANDS
+                .iter()
+                .filter(|(name, _, _)| fuzzy(name, token).is_some())
+                .map(|(name, detail, takes_path)| Item {
+                    label: name.to_string(),
+                    detail: detail.to_string(),
+                    replace: format!("{name} "),
+                    keep_open: *takes_path,
+                })
+                .collect();
+            (!items.is_empty()).then_some(Completion {
+                replace_start: start,
+                replace_end: end,
+                title: format!("{command} · action"),
+                items,
+                selected: 0,
+                // The bare command and a finished `list` are complete
+                // lines: Enter submits them.
+                enter_accepts: !token.is_empty() && token != "list",
+            })
+        }
+        Some("rm" | "remove") => {
+            let raw = token.trim_start_matches('"');
+            let items: Vec<Item> = listed(command)
+                .into_iter()
+                .filter(|(path, _)| fuzzy(path, raw).is_some())
+                .map(|(path, detail)| Item {
+                    replace: if path.contains(' ') { format!("\"{path}\"") } else { path.clone() },
+                    label: path,
+                    detail,
+                    keep_open: false,
+                })
+                .collect();
+            // A token that already names a listed directory is complete.
+            if items.is_empty() || items.iter().any(|i| i.replace == token) {
+                return None;
+            }
+            Some(Completion {
+                replace_start: start,
+                replace_end: end,
+                title: format!("{command} rm"),
+                items,
+                selected: 0,
+                enter_accepts: true,
+            })
+        }
+        Some(_) => None,
     }
 }
 
@@ -982,6 +1096,97 @@ mod tests {
         assert!(for_input("hey @plotter", 12, "").is_none());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn no_dirs(_: &str) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    #[test]
+    fn list_commands_offer_their_subcommands() {
+        for command in ["/rw", "/data", "/interpreters"] {
+            let text = format!("{command} ");
+            let c = for_input(&text, text.len(), "").unwrap();
+            assert_eq!(c.title, format!("{command} · action"));
+            assert_eq!(labels(&c), vec!["add", "rm", "list"]);
+            // The bare command is a complete line: Enter submits it.
+            assert!(!c.enter_accepts);
+            let add = &c.items[0];
+            assert_eq!(add.replace, "add ");
+            // `add` and `rm` go on to their path list; `list` is done.
+            assert!(add.keep_open && c.items[1].keep_open && !c.items[2].keep_open);
+        }
+        let text = "/rw a";
+        let c = for_input(text, text.len(), "").unwrap();
+        assert_eq!(labels(&c), vec!["add"]);
+        assert!(c.enter_accepts);
+        // A finished `list` submits on Enter.
+        let text = "/data list";
+        assert!(!for_input(text, text.len(), "").unwrap().enter_accepts);
+        // Other commands get no subcommand picker.
+        assert!(for_input("/places ", 8, "").is_none());
+    }
+
+    #[test]
+    fn list_add_offers_directories_only() {
+        let dir = std::env::temp_dir().join(format!("llung-completion-add-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("runs/deep")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "x").unwrap();
+
+        for command in ["/rw add", "/data add", "/workspace", "/runs"] {
+            let text = format!("{command} {}/", dir.display());
+            let c = for_input(&text, text.len(), "").unwrap();
+            assert_eq!(labels(&c), vec!["runs/"], "{command}");
+            assert!(c.items[0].keep_open);
+            // The typed directory is a complete argument: Enter submits.
+            assert!(!c.enter_accepts, "{command}");
+            // A fragment is a choice: Enter accepts.
+            let text = format!("{command} {}/ru", dir.display());
+            assert!(for_input(&text, text.len(), "").unwrap().enter_accepts, "{command}");
+        }
+        let text = format!("/rw add {}/", dir.display());
+        assert!(for_input(&text, text.len(), "").unwrap().title.starts_with("/rw add · "));
+        // A directory without subdirectories: nothing to offer.
+        let text = format!("/rw add {}/runs/deep/", dir.display());
+        assert!(for_input(&text, text.len(), "").is_none());
+        // Interpreters may be named by file.
+        let text = format!("/interpreters add {}/", dir.display());
+        let c = for_input(&text, text.len(), "").unwrap();
+        assert_eq!(labels(&c), vec!["runs/", "notes.txt"]);
+        assert!(c.enter_accepts);
+        // No path completion after any other subcommand.
+        let text = format!("/rw zap {}/", dir.display());
+        assert!(for_input(&text, text.len(), "").is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn list_rm_offers_the_listed_directories() {
+        let listed = |command: &str| -> Vec<(String, String)> {
+            match command {
+                "/rw" => vec![
+                    ("/work/experiments".into(), "saved".into()),
+                    ("/mnt/big drive/out".into(), "env LLUNG_RW_BINDS".into()),
+                ],
+                _ => Vec::new(),
+            }
+        };
+        let pick = |text: &str| for_input_in(text, text.len(), "", &[], &listed);
+
+        let c = pick("/rw rm ").unwrap();
+        assert_eq!(c.title, "/rw rm");
+        assert_eq!(labels(&c), vec!["/work/experiments", "/mnt/big drive/out"]);
+        assert_eq!(c.items[0].detail, "saved");
+        // A path with a space is quoted for the command parser.
+        assert_eq!(c.items[1].replace, "\"/mnt/big drive/out\"");
+        assert!(c.enter_accepts && !c.items[0].keep_open);
+
+        assert_eq!(labels(&pick("/rw rm exp").unwrap()), vec!["/work/experiments"]);
+        // A finished path, or nothing listed: no picker.
+        assert!(pick("/rw rm /work/experiments").is_none());
+        assert!(pick("/data rm ").is_none());
+        assert!(for_input_in("/rw rm ", 7, "", &[], &no_dirs).is_none());
     }
 
     #[test]

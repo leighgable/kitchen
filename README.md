@@ -77,10 +77,15 @@ Agents work with three kinds of directory, each with its own rules:
 Change them from the tui; changes are saved per machine in
 `~/.config/llung/places.json` and apply immediately:
 
-    /places                      # show all three and where each came from
+    /places list                 # show them all, where each came from, and the file
     /workspace ~/Code/project    # or: /workspace reset (back to the launch dir)
     /runs /mnt/scratch/runs      # must already exist; /runs reset
+    /rw add experiments          # extra writable directory; /rw rm experiments
     /data add ~/Code/data        # /data rm ~/Code/data
+
+`/rw`, `/data` and `/interpreters` complete like the other commands: the
+picker offers `add`, `rm` and `list`, then directories for `add` and the
+listed entries for `rm`.
 
 Local agents are told what changed at their next turn (the prompt leads
 with a notice), and their REPL sessions restart on next use so the
