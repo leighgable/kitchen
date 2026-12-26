@@ -167,3 +167,22 @@ def test_resume_past_the_end_refused(tmp_path):
     assert train.execute(done, resume=True) == 0
     with pytest.raises(train.ResumeError, match="is DONE"):
         train.execute(done, resume=True)
+
+
+def test_engine_checkpoint_warm_starts_via_init(tmp_path):
+    """init.checkpoint pointing at an ENGINE checkpoint (latest.pt with
+    rng/aux/guards/optimizer inside) must load under weights_only=True --
+    the v36-p2 warm-start path (P8 caught numpy scalars in the RNG state
+    breaking it)."""
+    first = tmp_path / "first"
+    config = write_config(first, _overrides())
+    assert train.execute(config) == 0
+    second = tmp_path / "second"
+    config2 = write_config(second, {
+        "model": {"factory": PROBE, "seq_len": 6, "hidden": 8},
+        "train": {"lr_schedule": "cosine"},  # np.cos lr -> np.float64 in the ckpt
+        "init": {"checkpoint": str(first / "checkpoints" / "latest.pt")},
+    })
+    report = train.check(config2)
+    assert "init:" in report, report
+    assert train.execute(config2) == 0

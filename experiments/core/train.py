@@ -60,6 +60,9 @@ train.param_groups: split named parameters into optimizer groups.
     scales the scheduled lr within that group (matched once, at optimizer
     construction -- no per-step scanning).
 
+train.betas: optional [beta1, beta2] for adam / adamw (default: the
+    torch defaults). The looping-latent runs use [0.9, 0.95].
+
 train.label_smoothing: amount > 0 (default 0) applied to F.cross_entropy
 calls made during pretrain/distill training. A model can veto per step
 with a `label_smoothing_on` attribute (bool or zero-arg callable) --
@@ -161,6 +164,7 @@ import importlib
 import importlib.util
 import json
 import os
+import pickle
 import platform
 import random
 import shutil
@@ -493,12 +497,20 @@ def batch_slice(obj, i: int, j: int):
 
 def load_weights(path: Path) -> dict:
     """A state_dict from .safetensors, a raw .pt/.bin state_dict, or an
-    engine checkpoint ({"model": state_dict, ...})."""
+    engine checkpoint ({"model": state_dict, ...}). Engine checkpoints
+    may carry python-side extras (rng/aux); a weights_only=True load of
+    those can fail on an unexpected global, so fall back to a full load
+    (run-dir checkpoints are trusted by construction)."""
     if path.suffix == ".safetensors":
         from safetensors.torch import load_file
 
         return load_file(str(path))
-    obj = torch.load(path, map_location="cpu", weights_only=True)
+    try:
+        obj = torch.load(path, map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError:
+        print(f"init: {path} needs a full load (engine checkpoint extras); "
+              "reloading with weights_only=False", flush=True)
+        obj = torch.load(path, map_location="cpu", weights_only=False)
     for key in ("model", "state_dict"):
         if isinstance(obj, dict) and isinstance(obj.get(key), dict):
             obj = obj[key]
@@ -522,8 +534,10 @@ def apply_init(model: torch.nn.Module, init: dict, search: Sequence[Path], sourc
     matched = [k for k, v in sd.items() if k in own and own[k].shape == v.shape]
     mismatched = [f"{k} {list(sd[k].shape)}->{list(own[k].shape)}" for k in sd if k in own and own[k].shape != sd[k].shape]
     unexpected = [k for k in sd if k not in own]
-    loaded_ptrs = {own[k].data_ptr() for k in matched}
-    missing = [k for k in own if k not in sd and own[k].data_ptr() not in loaded_ptrs]  # tied = loaded
+    # sparse tensors (e.g. the NextLat simplicial buffers) have no data_ptr
+    ptr_ok = [k for k in matched if not own[k].is_sparse]
+    loaded_ptrs = {own[k].data_ptr() for k in ptr_ok}
+    missing = [k for k in own if k not in sd and (own[k].is_sparse or own[k].data_ptr() not in loaded_ptrs)]  # tied = loaded
     if init.get("strict"):
         model.load_state_dict(sd, strict=True)
         how = "load_state_dict(strict)"
@@ -564,7 +578,10 @@ def lr_at(step: int, total: int, tr: dict) -> float:
     if schedule == "cosine":
         floor = float(tr.get("min_lr_frac", 0.1))
         progress = min(1.0, (step - warmup) / max(1, total - warmup))
-        return base * (floor + (1 - floor) * 0.5 * (1 + np.cos(np.pi * progress)))
+        # float(): np.cos would make this an np.float64, which then rides
+        # in optimizer.param_groups into checkpoints -- and a numpy scalar
+        # breaks weights_only=True warm-start loads (v36-p2 parity bug).
+        return float(base * (floor + (1 - floor) * 0.5 * (1 + np.cos(np.pi * progress))))
     raise ValueError(f"unknown train.lr_schedule '{schedule}' (constant | cosine)")
 
 
@@ -667,11 +684,13 @@ class Experiment:
         return loss, {k: round(v, 6) for k, v in sums.items()}
 
 
-def _base_optimizer(name: str, param_groups: list[dict], lr: float, wd: float) -> torch.optim.Optimizer:
+def _base_optimizer(name: str, param_groups: list[dict], lr: float, wd: float,
+                    betas: tuple | None = None) -> torch.optim.Optimizer:
+    extra = {"betas": tuple(betas)} if betas else {}
     if name == "adam":
-        return torch.optim.Adam(param_groups, lr=lr, weight_decay=wd)
+        return torch.optim.Adam(param_groups, lr=lr, weight_decay=wd, **extra)
     if name == "adamw":
-        return torch.optim.AdamW(param_groups, lr=lr, weight_decay=wd)
+        return torch.optim.AdamW(param_groups, lr=lr, weight_decay=wd, **extra)
     if name == "sgd":
         return torch.optim.SGD(param_groups, lr=lr, weight_decay=wd, momentum=0.9)
     raise ValueError(f"unknown optimizer '{name}' (adam | adamw | sgd)")
@@ -692,9 +711,12 @@ def make_optimizer(named_params, tr: dict) -> torch.optim.Optimizer:
     entries = list(named_params)
     name = str(tr["optimizer"]).lower()
     lr, wd = float(tr["lr"]), float(tr["weight_decay"])
+    betas = tr.get("betas")
+    if betas is not None:
+        betas = (float(betas[0]), float(betas[1]))
     rules = tr.get("param_groups") or []
     if not rules:
-        return _base_optimizer(name, [{"params": [p for _, p in entries]}], lr, wd)
+        return _base_optimizer(name, [{"params": [p for _, p in entries]}], lr, wd, betas)
     compiled = []
     for rule in rules:
         pat = rule.get("match") if isinstance(rule, dict) else None
@@ -717,7 +739,7 @@ def make_optimizer(named_params, tr: dict) -> torch.optim.Optimizer:
         if not bucket:
             raise ValueError(f"train.param_groups: pattern '{pat}' matched no parameters")
         groups.append({"params": bucket, "weight_decay": gwd, "lr": lr, "lr_mult": mult})
-    return _base_optimizer(name, groups, lr, wd)
+    return _base_optimizer(name, groups, lr, wd, betas)
 
 
 class _LabelSmoothing:
@@ -793,10 +815,13 @@ def load_aux(model, aux: dict | None) -> None:
 
 
 def _numpy_rng_state() -> dict:
-    """Portable numpy RNG state: raw get_state() holds a ndarray, which
-    weights_only=True loads refuse -- bytes + primitives load anywhere."""
+    """Portable numpy RNG state: raw get_state() holds a ndarray plus
+    numpy SCALARS in the tail (cached_gaussian is np.float64), which
+    weights_only=True loads refuse -- bytes + Python primitives load
+    anywhere."""
     name, keys, pos, *rest = np.random.get_state()
-    return {"name": name, "keys": keys.tobytes(), "pos": int(pos), "rest": list(rest)}
+    rest = [int(x) if isinstance(x, (int, np.integer)) else float(x) for x in rest]
+    return {"name": name, "keys": keys.tobytes(), "pos": int(pos), "rest": rest}
 
 
 def _numpy_rng_restore(d: dict) -> None:
@@ -1198,7 +1223,8 @@ def run_pretrain(r: Runner, teacher: torch.nn.Module | None = None) -> None:
             r.log(row)
             if _due(epoch, epochs, int(tr["checkpoint_every"])):
                 r.checkpoint(opt=opt)
-            r.chunk_stop(opt)
+            if epoch < epochs:  # never chunk-stop on the final step
+                r.chunk_stop(opt)
 
 
 def run_phases(r: Runner) -> None:
@@ -1292,7 +1318,8 @@ def run_phases(r: Runner) -> None:
                 )
                 if _due(step, total, int(tr["checkpoint_every"])):
                     r.checkpoint(opt=opt)
-                r.chunk_stop(opt)
+                if step < total:  # never chunk-stop on the final step
+                    r.chunk_stop(opt)
 
 
 def run_rl(r: Runner) -> None:

@@ -194,8 +194,43 @@ dropping JEPA for the NTP pretraining phase. Then I will divide phase 2 into Pha
   chunk-boundary-dependent times and legitimately differ across
   chunkings -- display only; excluded from the bit-for-bit assertion.
   Suites: 229 passed (3 pre-existing models/tests failures unrelated).
-- P8 — parity validation (v36 config; three phases per Revision 1).
-- P9 — cleanup + docs.
+- **P8 — DONE** (parity validated; report at
+  `runs/mux-cmhc-toy64-v36-p2/PARITY.md`, configs at
+  `experiments/configs/mux-cmhc-toy64-v36-{p1,p2}.yaml`, compare script
+  beside the report). **VERDICT: PASS (trend parity).** Two-config
+  discipline (P1 ntp-only, P2 warm-starts via `init.checkpoint`) mirrors
+  v35's phase1.pt hand-off exactly, including the P1/P2 optimizer-group
+  split v35 had. Landmarks: val_jepa_r1 crosses 0.5 at v35 step 475 / v36
+  450; hard32 >= 0.7 at 500 / 500; margin crosses 0 at 450 / 450;
+  null_cos < 0.05 at 570 / 575 -- all within one probe interval. K=4
+  block val_r1 tracks v35 slightly above (0.20->0.88 vs 0.11->0.83);
+  routing health in family (H 0.64, cf 0.33, erank 0.50, gn max 60).
+  Finding: the v35 K=8 snap-back did NOT recur in v36 (0.859 -> 0.875,
+  null_cos 0.023 vs v35's 0.797 -> 0.703 / 0.448) -- flag for the next
+  experiment: either GPU-chaos luck or a real effect of the engine's
+  per-step semantics; re-run K=8 longer per the v35 NOTES plan.
+  Also established: GPU training here is nondeterministic run-to-run
+  (identical config diverges from step 1 -- backward atomics), so
+  weight-level parity is not a meaningful bar anywhere in this harness.
+
+  P8 hardened the engine further (each found by the real run):
+  - `train.betas` (v35's AdamW used (0.9, 0.95)).
+  - `lr_at` coerced to float -- `np.cos` made optimizer lr an
+    np.float64, breaking weights_only warm-start loads.
+  - `load_weights` falls back to weights_only=False for engine
+    checkpoints (they legitimately carry rng/aux extras).
+  - `apply_init` skips data_ptr on sparse tensors (NextLat B1/B2).
+  - chunk_stop never fires on the final step (P1 wrote CHUNKED instead
+    of DONE at exactly the budget boundary).
+  - `LoopRig.to` moves the whitener's `dev` (CPU->CUDA bug).
+  - Guard metric names are row columns: `train_H_latent`, not
+    `H_latent`.
+  - The v36 parity configs are host-bound; test_configs.py excludes them
+    from the image-portability rules (validated by PARITY.md instead).
+- **P9 — DONE**: V35_FIXES.md epilogue (driver retired, techniques live
+  in the core path); RESEARCH-HARNESS-PLAN.md 1.1 documents every new
+  engine key; plan file marks P0-P9 complete. Suites: 230 passed (3
+  pre-existing models/tests failures unrelated).
 
 ## New config schema (what `cli.py new` should be able to write)
 

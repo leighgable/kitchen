@@ -80,6 +80,29 @@ python3 core/cli.py {check,run,launch,status,ls,stop} <run>
   (`core/tasks.py`: parity, lastbit) or a plug-in with `val`,
   `sample(n, step)` and optional `loss` / `metrics` / `distill_loss` /
   `reward`. The contract lives in train.py's docstring.
+- v36 engine additions (all optional; defaults reproduce the original
+  behavior). See experiments/core/V36_CORE_INTEGRATION_PLAN.md for the
+  full story:
+  - `train.param_groups`: glob-matched optimizer groups
+    (`{match, weight_decay, lr_mult}`; first match wins, catch-all `*`
+    required, typos fail loudly). `train.betas` for Adam(W).
+  - `train.label_smoothing`: gated `F.cross_entropy` patch; a model vets
+    per step via a `label_smoothing_on` attribute.
+  - `train.phases`: named step curriculum (pretrain mode): `{name, lr,
+    steps}` or `{name, lr, blocks: [[K, steps], ...], fast_warm_steps}`;
+    one optimizer step + one metrics row per step; the lr schedule resets
+    inside EVERY block; the model hook `set_loop_context(phase, k, block,
+    block_steps, fast_warm)` is called before every step.
+  - `train.guards`: abort conditions checked after every logged row
+    (`{metric, above|below, streak, window, abort}`; window = rolling
+    median over N rows, full window required). Trips raise GuardTrip
+    carrying the abort name into FAILED. State rides in checkpoints.
+  - Resume + chunked runs: `cli.py run --resume` / `cli.py resume`
+    continue from checkpoints/latest.pt (weights + optimizer + RNG +
+    the model's versioned `save_aux()`/`load_aux()` python-side state);
+    `train.chunk_steps` (env LLUNG_CHUNK_STEPS) snapshots and exits 2
+    with a CHUNKED marker, no verdict; `launch` auto-resumes CHUNKED
+    runs. metrics.csv appends with (phase, K, step) dedupe.
 - `core/cli.py` (typer) is the single entry point for humans and agents;
   `check` validates a plug-in (shapes, params, gradient flow) before a
   run is launched.
