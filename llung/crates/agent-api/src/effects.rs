@@ -113,6 +113,7 @@ const BARE_TIERS: &[(&str, Tier)] = &[
     ("unwatch", Tier::Host),
     ("glob", Tier::FsRead),
     ("grep", Tier::FsRead),
+    ("read", Tier::FsRead),
     // Read-only and network-less, but a real process: the llung-pdf
     // helper runs inside bubblewrap (sandbox/pdf.rs), never in-process.
     ("pdf_read", Tier::FsRead),

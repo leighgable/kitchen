@@ -162,6 +162,22 @@ pub const GREP_TOOL_SCHEMA: &str = r#"
 }
 "#;
 
+pub const READ_TOOL_SCHEMA: &str = r#"
+{
+    "name": "read",
+    "description": "Read a text file with line numbers, one call per range (up to 400 lines). Use to study source files, configs, logs, or any file grep located. Prefer over bash sed/cat/grep-paging: one read replaces many shell calls, saving the tool budget for real work.",
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "path": {"type": "string", "description": "File to read (relative paths resolve against the workspace)."},
+            "offset": {"type": "integer", "description": "OPTIONAL first line, 1-based (default 1). The truncation footer tells you the next offset when a file is longer than the limit."},
+            "limit": {"type": "integer", "description": "OPTIONAL max lines (default and cap 400; pass fewer for a quick peek)."}
+        },
+        "required": ["path"]
+    }
+}
+"#;
+
 pub const EDIT_TOOL_SCHEMA: &str = r#"
 {
     "name": "edit",
@@ -465,6 +481,16 @@ pub fn tool_catalog() -> &'static [ToolSpec] {
             usage: "grep: search file contents with a regex. Returns matching lines as \
                      path:line:text. args: pattern (required), path (optional file or dir, \
                      default workspace), include (optional glob filter like '*.rs').",
+        },
+        ToolSpec {
+            name: "read",
+            description: "Read a text file with line numbers in one call (paged via offset)",
+            schema: READ_TOOL_SCHEMA,
+            usage: "read: numbered lines of a text file, ONE call instead of a dozen \
+                     sed ranges. args: path (required), offset (1-based start, default 1), \
+                     limit (default/cap 400). Long files: the truncation footer gives the \
+                     next offset. Read the whole file in 1-3 calls, THEN reason about it — \
+                     re-reading the same ranges is the #1 budget burner.",
         },
         ToolSpec {
             name: "edit",

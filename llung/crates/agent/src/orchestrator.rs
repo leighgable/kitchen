@@ -2529,7 +2529,11 @@ async fn generate_reply(
                 format!(
                     "⚠ I hit my per-turn tool budget ({max_steps} calls). \
                      The results above are in the chat — ask me to continue \
-                     and I'll pick up from them."
+                     and I'll pick up from them. When continuing: use `zoom` \
+                     on the numbered history lines to re-read an earlier \
+                     result's FULL text instead of running the same \
+                     sed/grep again; read whole files with `read` in one \
+                     call rather than paging ranges."
                 ),
                 None,
             )

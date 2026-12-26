@@ -8,9 +8,10 @@
 pub mod edit;
 pub mod glob;
 pub mod grep;
+pub mod read;
 
 /// Names of every host tool, also advertised in the tool catalog.
-pub const HOST_TOOLS: &[&str] = &["glob", "grep", "edit"];
+pub const HOST_TOOLS: &[&str] = &["glob", "grep", "read", "edit"];
 
 /// Dispatch to a host tool. Returns `None` when `name` is not a host
 /// tool, so the caller falls through to the wasm runtime path.
@@ -23,6 +24,7 @@ pub fn dispatch(
     match name {
         "glob" => Some(glob::run_in(arguments_json, scope)),
         "grep" => Some(grep::run_in(arguments_json, scope)),
+        "read" => Some(read::run_in(arguments_json, scope)),
         "edit" => Some(edit::run_in(arguments_json, scope)),
         _ => None,
     }
