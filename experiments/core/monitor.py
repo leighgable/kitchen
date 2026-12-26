@@ -9,8 +9,9 @@ CLI -- `python core/cli.py status <run>` / `ls` -- but importable too:
 
 TensorBoard is the human's browser tool; the agent never talks to it.
 
-Run states (run_state): DONE, FAILED, RUNNING (pid alive), DEAD (pid gone
-without a sentinel -- SIGKILL/OOM, or its sandbox session closed),
+Run states (run_state): DONE, FAILED, CHUNKED (chunk budget spent,
+resume to continue), RUNNING (pid alive), DEAD (pid gone without a
+sentinel -- SIGKILL/OOM, or its sandbox session closed),
 RUNNING? (launched from another sandbox session: its pid is in another
 pid namespace, so liveness is unknown -- judge by "last write"), NEW
 (config only).
@@ -99,6 +100,8 @@ def run_state(run_dir) -> str:
         return "FAILED"
     if (run_dir / "DONE").exists():
         return "DONE"
+    if (run_dir / "CHUNKED").exists():
+        return "CHUNKED"  # chunk budget spent (train.chunk_steps): resume to continue
     pid, ns = read_pid(run_dir)
     if pid is not None:
         if ns and ns != _pid_namespace():

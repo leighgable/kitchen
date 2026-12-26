@@ -35,17 +35,15 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    # Prefix sliding attention (Triton kernels) for experiments/models'
-    # LatentLM. Source only (flake = false): its own nixpkgs / torch pins
-    # stay out. Built by projectOverlay below into BOTH python envs (dev
-    # venv + the agent's torch-python). Locked to a commit; after pushing
-    # to the prefix repo:
-    #   nix flake update prefix-src && direnv reload
     prefix-src = {
       url = "github:leighgable/prefix";
       flake = false;
     };
 
+    boundless-src = {
+      url = "github:kensho-technologies/fastboundlessbpe";
+      flake = false;
+    };
   };
 
   outputs =
@@ -58,6 +56,7 @@
       rust-overlay,
       llama-cpp,
       prefix-src,
+      boundless-src,
       ...
     }:
     let
@@ -197,6 +196,38 @@
                   transformers = [ ];
                 };
               };
+              heapdict = hacks.nixpkgsPrebuilt {
+                from = python.pkgs.heapdict;
+              };
+
+              boundlessbpe =
+                let
+                  rustPlatform = pkgs.rustPlatform;
+                in
+                final.stdenv.mkDerivation {
+                  pname = "boundlessbpe";
+                  version = "0.1.0";
+                  src = boundless-src;
+
+                  env.PYO3_USE_ABI3_FORWARD_COMPATIBILITY = "1";
+
+                  cargoDeps = rustPlatform.importCargoLock {
+                    lockFile = "${boundless-src}/Cargo.lock";
+                  };
+
+                  nativeBuildInputs = [
+                    final.pyprojectHook
+                    rustPlatform.cargoSetupHook
+                    rustPlatform.maturinBuildHook
+                  ]
+                  ++ final.resolveBuildSystem { maturin = [ ]; };
+
+                  passthru.dependencies = {
+                    regex = [ ];
+                    heapdict = [ ];
+                  };
+                };
+
               torch =
                 # No derivation input: a nixpkgs bump that moves torch off
                 # 2.15.0 (the uv.lock pin triton/transformers resolve
@@ -345,6 +376,33 @@
           # Python for the agent's repl tool, defined with pyproject-nix:
           # a real pyproject.toml (./python-tool) rendered into a
           # withPackages closure, so adding deps is a pyproject edit.
+          # boundlessbpe is a Rust/maturin build from the boundless-src
+          # flake input (not a PyPI wheel), so it enters the nixpkgs
+          # package set via packageOverrides; pyproject-nix then resolves
+          # the pyproject dep against it like any other.
+          pythonTool = pkgs.python314.override {
+            packageOverrides = final: prev: {
+              boundlessbpe = prev.buildPythonPackage {
+                pname = "boundlessbpe";
+                version = "0.1.0";
+                src = boundless-src;
+                pyproject = true;
+                cargoDeps = pkgs.rustPlatform.importCargoLock {
+                  lockFile = "${boundless-src}/Cargo.lock";
+                };
+                nativeBuildInputs = [
+                  pkgs.rustPlatform.cargoSetupHook
+                  pkgs.rustPlatform.maturinBuildHook
+                ];
+                propagatedBuildInputs = [
+                  final.regex
+                  final.heapdict
+                ];
+                env.PYO3_USE_ABI3_FORWARD_COMPATIBILITY = "1";
+                doCheck = false;
+              };
+            };
+          };
           pythonToolProject = pyproject-nix.lib.project.loadPyproject {
             projectRoot = ./python-tool;
           };
@@ -370,9 +428,9 @@
               ];
             }
           );
-          python_tool = pkgs.python314.withPackages (
+          python_tool = pythonTool.withPackages (
             pythonToolProject.renderers.withPackages {
-              python = pkgs.python314;
+              python = pythonTool;
             }
           );
         };
@@ -396,7 +454,11 @@
           # closure. (A symlink, not a makeWrapper script: the venv
           # finds its pyvenv.cfg via argv[0].)
           python_torch = (mkPythonSets system backend).mkVirtualEnv "llung-torch-env" (
-            workspace.deps.default // { prefix = [ ]; }
+            workspace.deps.default
+            // {
+              prefix = [ ];
+              boundlessbpe = [ ];
+            }
           );
         in
         {
@@ -738,7 +800,13 @@
             let
               rs = researchFor system backend;
               pythonSet = (mkPythonSets system backend).overrideScope editableOverlay;
-              virtualenv = pythonSet.mkVirtualEnv "llung-dev-env" (workspace.deps.all // { prefix = [ ]; });
+              virtualenv = pythonSet.mkVirtualEnv "llung-dev-env" (
+                workspace.deps.all
+                // {
+                  prefix = [ ];
+                  boundlessbpe = [ ];
+                }
+              );
               rocmEnv = pkgs.symlinkJoin {
                 name = "rocm-combined";
                 paths = with pkgs.rocmPackages; [

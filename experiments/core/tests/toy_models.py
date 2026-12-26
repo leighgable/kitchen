@@ -25,6 +25,70 @@ def broken(**_):
     return object()
 
 
+class ContextProbe(MLP):
+    """Reports its last set_loop_context call through training_loss parts
+    (P1 phase-curriculum tests). The engine re-imports plug-in files as
+    fresh modules, so class-level registries would never see the run's
+    instance -- parts land in metrics.csv instead, no registry needed."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._ctx = dict(phase="?", k=-1, block=-1, block_steps=-1, fast_warm=False)
+        self.aux_n = 0  # python-side state; must survive a resume round-trip
+
+    def set_loop_context(self, phase, k, block, block_steps, fast_warm):
+        self._ctx = dict(phase=phase, k=k, block=block,
+                         block_steps=block_steps, fast_warm=fast_warm)
+
+    def training_loss(self, x, y=None):
+        import torch.nn.functional as F
+
+        self.aux_n += 1  # advanced every train step; a resume must not reset it
+        loss = F.cross_entropy(self(x), y.reshape(-1).long())
+        c = self._ctx
+        return loss, {"ctx_k": float(c["k"]), "ctx_block": float(c["block"]),
+                      "ctx_steps": float(c["block_steps"]),
+                      "ctx_fw": float(c["fast_warm"]),
+                      "ctx_n": float(self.aux_n)}
+
+    def save_aux(self):
+        return {"aux_n": self.aux_n}
+
+    def load_aux(self, state):
+        self.aux_n = int(state["aux_n"])
+
+
+class SmoothingProbe(MLP):
+    """Detects whether the engine's label-smoothing patch is ACTIVE during
+    its training_loss, and vets smoothing per phase (regression test: the
+    gate must see THIS step's phase -- set_loop_context runs BEFORE the
+    gate is read)."""
+
+    _PROBE_LOGITS = ((2.0, 0.5, -1.0), (0.1, 1.2, 0.3))
+    _PROBE_TARGET = (0, 2)
+
+    def __init__(self, smooth_phases=("b",), **kwargs):
+        super().__init__(**kwargs)
+        self._smooth_phases = tuple(smooth_phases)
+        self._live_phase = "ntp"
+
+    def set_loop_context(self, phase, k=None, block=None, block_steps=None, fast_warm=False):
+        self._live_phase = phase
+
+    def label_smoothing_on(self):
+        return self._live_phase in self._smooth_phases
+
+    def training_loss(self, x, y=None):
+        import torch.nn.functional as F
+
+        logits = torch.tensor(self._PROBE_LOGITS)
+        target = torch.tensor(self._PROBE_TARGET)
+        raw = float(F.cross_entropy(logits, target, label_smoothing=0.0))
+        got = float(F.cross_entropy(logits, target))  # patched when the gate is on
+        loss = F.cross_entropy(self(x), y.reshape(-1).long())
+        return loss, {"ls_active": float(abs(got - raw) > 1e-9)}
+
+
 class TinyLM(torch.nn.Module):
     """ids (B, T) -> logits (B, T, vocab): embedding + MLP, no attention."""
 

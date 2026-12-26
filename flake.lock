@@ -1,5 +1,21 @@
 {
   "nodes": {
+    "boundless-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1783036017,
+        "narHash": "sha256-I6usNabr6E5qkApICao65QwmULVXKPjXjS2AERGIYvI=",
+        "owner": "kensho-technologies",
+        "repo": "fastboundlessbpe",
+        "rev": "c2dce3131093aa4c7fc595c91b15a861dea3094c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "kensho-technologies",
+        "repo": "fastboundlessbpe",
+        "type": "github"
+      }
+    },
     "flake-parts": {
       "inputs": {
         "nixpkgs-lib": "nixpkgs-lib"
@@ -134,6 +150,7 @@
     },
     "root": {
       "inputs": {
+        "boundless-src": "boundless-src",
         "llama-cpp": "llama-cpp",
         "nixpkgs": "nixpkgs",
         "prefix-src": "prefix-src",

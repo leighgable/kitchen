@@ -9,5 +9,8 @@ dependencies = [
     "scikit-learn",
     "scipy",
     "plotly",
-    "pandas"
+    "pandas",
+    # Rust/maturin tokenizer; built from the boundless-src flake input
+    # via packageOverrides in flake.nix (not a PyPI wheel).
+    "boundlessbpe",
 ]

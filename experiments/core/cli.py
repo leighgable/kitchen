@@ -229,6 +229,10 @@ def run(
         "--board", envvar="LLUNG_BOARD",
         help="Serve TensorBoard over the run's parent directory while training "
              "(LLUNG_BOARD_HOST / LLUNG_BOARD_PORT; stops with the run).")] = False,
+    resume: Annotated[bool, typer.Option(
+        "--resume",
+        help="Continue a CHUNKED / FAILED / DEAD run from checkpoints/latest.pt "
+             "(appends metrics, restores optimizer + RNG + aux state).")] = False,
 ):
     """Run in the foreground (blocks until the run ends)."""
     import train
@@ -242,8 +246,8 @@ def run(
         tb = subprocess.Popen(board_argv(logdir, host, port), stdin=subprocess.DEVNULL)
         typer.echo(f"tensorboard: {logdir} on {host}:{port} (pid {tb.pid})", err=True)
     try:
-        code = train.execute(cfg, mode and mode.value, device, run_dir=run_dir)
-    except train.RunDirInUse as e:
+        code = train.execute(cfg, mode and mode.value, device, run_dir=run_dir, resume=resume)
+    except (train.RunDirInUse, train.ResumeError) as e:
         fail(str(e))
     finally:
         if tb is not None:
@@ -277,25 +281,52 @@ def board(
 
 @app.command()
 def launch(run: RunArg, mode: ModeOpt = None, device: DeviceOpt = None):
-    """Start a run DETACHED (own process group, output -> train.log) and return at once."""
+    """Start a run DETACHED (own process group, output -> train.log) and return at once.
+
+    A CHUNKED run (train.chunk_steps budget spent) is RESUMED from its
+    checkpoint instead of restarted; everything else starts fresh."""
     cfg = config_path(run)
     run_dir = cfg.parent
     state = monitor.run_state(run_dir)
     if state in ("RUNNING", "RUNNING?"):
         fail(f"{run_dir.name} is already {state}; stop it first or use a new run id")
-    argv = [sys.executable, str(Path(__file__).resolve()), "run", str(cfg)]
+    _spawn(run_dir, cfg, mode, device, resume=state == "CHUNKED")
+
+
+@app.command()
+def resume(run: RunArg, mode: ModeOpt = None, device: DeviceOpt = None):
+    """Resume a CHUNKED / FAILED / DEAD run from checkpoints/latest.pt (detached)."""
+    cfg = config_path(run)
+    run_dir = cfg.parent
+    state = monitor.run_state(run_dir)
+    if state in ("RUNNING", "RUNNING?"):
+        fail(f"{run_dir.name} is already {state}; stop it first")
+    if state == "DONE":
+        fail(f"{run_dir.name} is DONE -- nothing to resume (launch starts a new run)")
+    if not (run_dir / "checkpoints" / "latest.pt").is_file():
+        fail(f"no checkpoint at {run_dir}/checkpoints/latest.pt -- nothing to resume")
+    _spawn(run_dir, cfg, mode, device, resume=True)
+
+
+def _spawn(run_dir: Path, cfg: Path, mode: Mode | None, device: str | None,
+           resume: bool = False) -> None:
+    """Shared detached spawn behind `launch` and `resume`."""
+    argv = [sys.executable, str(Path(__file__).resolve()), "run", str(cfg), "--resume"] if resume \
+        else [sys.executable, str(Path(__file__).resolve()), "run", str(cfg)]
     if mode:
         argv += ["--mode", mode.value]
     if device:
         argv += ["--device", device]
-    for stale in ("DONE", "FAILED"):  # don't let `status` race the child
-        (run_dir / stale).unlink(missing_ok=True)
+    if not resume:  # a fresh start must not inherit any verdict (or marker)
+        for stale in ("DONE", "FAILED", "CHUNKED"):  # don't let `status` race the child
+            (run_dir / stale).unlink(missing_ok=True)
     with (run_dir / "train.log").open("w") as log:
         p = subprocess.Popen(argv, cwd=run_dir, stdout=log, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True)
     (run_dir / "PID").write_text(f"{p.pid}\n{monitor._pid_namespace()}\n")
     _request_run_watch(run_dir)
-    typer.echo(f"launched {run_dir.name} (pid {p.pid}) -> {run_dir}\npoll with: cli.py status {run}")
+    typer.echo(f"{'resumed' if resume else 'launched'} {run_dir.name} (pid {p.pid}) -> {run_dir}\n"
+               f"poll with: cli.py status {run_dir}")
 
 
 def _request_run_watch(run_dir: Path) -> None:
@@ -337,6 +368,9 @@ def status(
     if not run_dir.is_dir():
         fail(f"no run at {run_dir}")
     typer.echo(monitor.summarize(run_dir, tail))
+    if monitor.run_state(run_dir) == "CHUNKED":
+        done = len(monitor._rows(run_dir))
+        typer.echo(f"chunked: {done} steps logged; continue with: cli.py resume {run_dir}")
 
 
 @app.command("ls")

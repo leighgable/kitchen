@@ -47,6 +47,55 @@ latent loop, a discrete pass, several terms). `parts` (floats) become
 metrics.csv columns: val_<k> from the eval pass, train_<k> averaged over
 each epoch. Modes pretrain and ga support it (distill / rl need outputs).
 
+Two OPTIONAL train keys the engine understands (defaults reproduce the
+plain single-group behavior):
+
+train.param_groups: split named parameters into optimizer groups.
+    [{match: "feedback.*", weight_decay: 0.05, lr_mult: 0.3},
+     {match: "residual.stream_embed", weight_decay: 0.01},
+     {match: "*", weight_decay: 0.01}]            # catch-all REQUIRED
+    `match` is a glob on the parameter NAME, first match wins. An
+    unmatched pattern or an uncovered parameter is a config error (named
+    loudly in `check`), never a silently skipped tensor. `lr_mult`
+    scales the scheduled lr within that group (matched once, at optimizer
+    construction -- no per-step scanning).
+
+train.label_smoothing: amount > 0 (default 0) applied to F.cross_entropy
+calls made during pretrain/distill training. A model can veto per step
+with a `label_smoothing_on` attribute (bool or zero-arg callable) --
+e.g. keep phase 1 and eval clean while phase 2 smooths.
+
+train.phases: a named step curriculum (pretrain mode ONLY; one optimizer
+step and one metrics row per step):
+    phases:
+      - {name: ntp, steps: 400, lr: 3e-4}
+      - {name: jepa, lr: 1e-4, blocks: [[4, 170], [8, 20]],
+         fast_warm_steps: 30}
+      - {name: distill, steps: 100, lr: 1e-4}
+    A phase has flat `steps` (one block, k=0) or K `blocks` [[K, steps],
+    ...]. The lr schedule (phase lr, warmup, lr_schedule, min_lr_frac)
+    resets INSIDE every block -- a cosine decays within each K stage.
+    Per-group `lr_mult` still applies. Before EVERY step the engine calls
+    the model hook, if it defines one:
+        model.set_loop_context(phase=..., k=..., block=j,
+                               block_steps=nsteps, fast_warm=...)
+    so the model sees the live loop depth / block position / per-block
+    EMA fast-warm without the engine knowing what a loop is. Rows carry
+    `phase` and `K` columns. `cli.py check` runs one dry forward+backward
+    per declared block, so a curriculum stage that does not build fails
+    before the run starts.
+
+train.guards: abort conditions checked after EVERY logged row (v35's
+    router-lock / grad-spike / clock streaks, made generic):
+    [{metric: grad_norm, above: 120, window: 20, abort: "GRADIENT SPIKES"},
+     {metric: H_latent, below: 0.02, streak: 20, abort: "ROUTER LOCKED"}]
+    `metric` must be a logged column (a typo fails the run loudly).
+    Exactly one of `above` / `below`. `streak` (default 1) counts
+    CONSECUTIVE violating rows. `window: N` judges the rolling MEDIAN of
+    the last N values and only once the window is full (v35's gn_med20).
+    On trip the run aborts with a GuardTrip carrying the `abort` name,
+    so FAILED greps find it.
+
 If the model defines `warm_start_from(state_dict)`, init calls it (the
 architecture's own copy policy); otherwise matching keys with matching
 shapes are loaded. Either way a load report lands in train.log and
@@ -79,6 +128,20 @@ the resolved config; the agent polls it, sentinels are idempotent IPC):
     PID                    "<pid>\\n<pid namespace>" of the trainer
     DONE                   clean exit (first line "exit=0")
     FAILED                 any exception or stop signal (traceback)
+    CHUNKED                train.chunk_steps / LLUNG_CHUNK_STEPS budget spent:
+                           a resume snapshot exists, NO verdict is written;
+                           `cli.py resume` (or `launch`) continues the run
+
+Resume (P2): `cli.py run --resume` / `cli.py resume` continue a CHUNKED,
+FAILED or DEAD run from checkpoints/latest.pt: weights, optimizer, RNG
+(torch/numpy/python), and the model's python-side state via its optional
+`save_aux()` / `load_aux(state)` hooks (versioned; a version mismatch
+warns and cold-starts that state). metrics.csv is APPENDED, never
+truncated, and duplicate (phase, K, step) rows are skipped -- a crash
+between a row and its checkpoint cannot double-log. A DONE run is never
+resumed (launch starts a new run). chunk_steps counts steps per PROCESS;
+each chunk snapshots and exits 2, and resuming continues at the saved
+curriculum position (mid-block resumes are exact).
 
 Everything is seeded from config["seed"]; a rerun of the same config in
 the same run dir reproduces the run (sentinels from a previous attempt
@@ -89,8 +152,10 @@ another run's verdict or metrics.
 
 from __future__ import annotations
 
+import collections
 import copy
 import csv
+import fnmatch
 import hashlib
 import importlib
 import importlib.util
@@ -162,6 +227,12 @@ DEFAULTS = {
         "rollouts": 64,
         "entropy_beta": 0.01,
         # shared
+        "label_smoothing": 0.0,  # F.cross_entropy smoothing in pretrain/distill;
+                                 # models veto per step via `label_smoothing_on`
+        "param_groups": None,  # [{match, weight_decay, lr_mult}] or None = one group
+        "chunk_steps": 0,  # >0: snapshot + exit 2 after N steps (LLUNG_CHUNK_STEPS
+                           # env wins); `cli.py resume` continues the run
+        "guards": [],  # [{metric, above|below, streak, window, abort}] -> GuardTrip
         "checkpoint_every": 5,
         "keep_checkpoints": 0,  # keep only the newest N step_*.pt (0 = all)
     },
@@ -197,6 +268,22 @@ def merge_config(raw: dict) -> dict:
     return cfg
 
 
+def _phase_blocks(phase: dict) -> list[tuple[int, int]]:
+    """The (k, nsteps) curriculum of one phase: explicit K blocks, or a
+    single flat block k=0 over `steps`. Validates shape; the counts are
+    consumed by run_phases and by `check`'s per-block dry runs."""
+    if phase.get("blocks"):
+        blocks = []
+        for entry in phase["blocks"]:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError(f"train.phases block must be [K, steps], got {entry!r}")
+            blocks.append((int(entry[0]), int(entry[1])))
+        return blocks
+    if phase.get("steps") is None:
+        raise ValueError(f"train.phases entry needs 'steps' or 'blocks': {phase!r}")
+    return [(0, int(phase["steps"]))]
+
+
 def load_config(path, mode: str | None = None, device: str | None = None) -> dict:
     cfg = merge_config(yaml.safe_load(Path(path).read_text()) or {})
     if mode:
@@ -210,6 +297,17 @@ def load_config(path, mode: str | None = None, device: str | None = None) -> dic
             "model.factory is not set -- point it at your architecture, "
             "e.g. 'models/mynet.py:Net' (see core/train.py 'Plug-in contract')"
         )
+    if cfg["train"].get("phases"):
+        if cfg["mode"] != "pretrain":
+            raise ValueError(
+                f"train.phases is only supported in mode 'pretrain' (got '{cfg['mode']}')"
+            )
+        for phase in cfg["train"]["phases"]:
+            if not isinstance(phase, dict) or not phase.get("name"):
+                raise ValueError(f"train.phases entries need a 'name': {phase!r}")
+            _phase_blocks(phase)  # shape-validates blocks / steps now
+            float(phase.get("lr", cfg["train"]["lr"]))
+        _parse_guards(cfg["train"])  # structural validation now, loud at check time
     return cfg
 
 
@@ -569,54 +667,337 @@ class Experiment:
         return loss, {k: round(v, 6) for k, v in sums.items()}
 
 
-def make_optimizer(params, tr: dict) -> torch.optim.Optimizer:
+def _base_optimizer(name: str, param_groups: list[dict], lr: float, wd: float) -> torch.optim.Optimizer:
+    if name == "adam":
+        return torch.optim.Adam(param_groups, lr=lr, weight_decay=wd)
+    if name == "adamw":
+        return torch.optim.AdamW(param_groups, lr=lr, weight_decay=wd)
+    if name == "sgd":
+        return torch.optim.SGD(param_groups, lr=lr, weight_decay=wd, momentum=0.9)
+    raise ValueError(f"unknown optimizer '{name}' (adam | adamw | sgd)")
+
+
+def make_optimizer(named_params, tr: dict) -> torch.optim.Optimizer:
+    """Build the optimizer from `train` config.
+
+    Without `train.param_groups`: one group over every parameter, exactly
+    as before. With it: each entry `{match: <glob on the parameter NAME>,
+    weight_decay, lr_mult}` forms a group (first match wins; a catch-all
+    '*' rule is required so no parameter is skipped). A pattern that
+    matches nothing, or a parameter no pattern covers, raises here -- the
+    run fails in `cli.py check`, not silently in training. Matching runs
+    ONCE at construction, so a 50M-param model pays no per-step cost.
+    `lr_mult` rides on the group; the training loop multiplies the
+    scheduled lr by it (`lr_at(...) * group['lr_mult']`)."""
+    entries = list(named_params)
     name = str(tr["optimizer"]).lower()
     lr, wd = float(tr["lr"]), float(tr["weight_decay"])
-    if name == "adam":
-        return torch.optim.Adam(params, lr=lr, weight_decay=wd)
-    if name == "adamw":
-        return torch.optim.AdamW(params, lr=lr, weight_decay=wd)
-    if name == "sgd":
-        return torch.optim.SGD(params, lr=lr, weight_decay=wd, momentum=0.9)
-    raise ValueError(f"unknown optimizer '{name}' (adam | adamw | sgd)")
+    rules = tr.get("param_groups") or []
+    if not rules:
+        return _base_optimizer(name, [{"params": [p for _, p in entries]}], lr, wd)
+    compiled = []
+    for rule in rules:
+        pat = rule.get("match") if isinstance(rule, dict) else None
+        if not isinstance(pat, str) or not pat:
+            raise ValueError(f"train.param_groups entry needs a 'match' glob: {rule!r}")
+        compiled.append((pat, float(rule.get("weight_decay", wd)), float(rule.get("lr_mult", 1.0))))
+    buckets: list[list] = [[] for _ in compiled]
+    for pname, p in entries:
+        for i, (pat, _, _) in enumerate(compiled):
+            if fnmatch.fnmatchcase(pname, pat):
+                buckets[i].append(p)
+                break
+        else:
+            raise ValueError(
+                f"train.param_groups: no 'match' rule covers parameter '{pname}' "
+                "(add a catch-all {'match': '*'} rule)"
+            )
+    groups = []
+    for (pat, gwd, mult), bucket in zip(compiled, buckets):
+        if not bucket:
+            raise ValueError(f"train.param_groups: pattern '{pat}' matched no parameters")
+        groups.append({"params": bucket, "weight_decay": gwd, "lr": lr, "lr_mult": mult})
+    return _base_optimizer(name, groups, lr, wd)
+
+
+class _LabelSmoothing:
+    """Gated `F.cross_entropy` label-smoothing patch (v35's LS_CURRENT
+    global, made generic). Installed only for the duration of a training
+    loop and restored on exit. `on` is re-evaluated every optimizer step
+    via `label_smoothing_active`, so a model can smooth only some phases
+    (e.g. phase 2 of a curriculum) while phase 1 and eval stay clean."""
+
+    def __init__(self, amount: float):
+        self.amount = float(amount)
+        self.on = False
+        self._orig = None
+
+    def __enter__(self):
+        if self.amount <= 0:
+            return self
+        self._orig = F.cross_entropy
+        gate = self
+
+        def patched(*args, **kw):
+            if gate.on and "label_smoothing" not in kw:
+                kw["label_smoothing"] = gate.amount
+            return gate._orig(*args, **kw)
+
+        F.cross_entropy = patched
+        return self
+
+    def __exit__(self, *exc):
+        if self._orig is not None:
+            F.cross_entropy = self._orig
+            self._orig = None
+        return False
+
+
+def label_smoothing_active(model, tr: dict) -> bool:
+    """Whether smoothing applies to THIS step. A model plug-in may carry a
+    `label_smoothing_on` attribute (bool, or zero-arg callable consulted
+    per step); absent means always on when configured."""
+    if float(tr.get("label_smoothing", 0.0)) <= 0:
+        return False
+    hook = getattr(model, "label_smoothing_on", None)
+    if callable(hook):
+        return bool(hook())
+    if hook is not None:
+        return bool(hook)
+    return True
 
 
 # ------------------------------------------------------------------- runner
 
-class Runner:
-    """metrics.csv + TensorBoard + checkpoints, one row per step."""
+AUX_VERSION = 1  # bump when save_aux/load_aux payloads change shape
 
-    def __init__(self, mode: str, exp: Experiment, run_dir: Path):
+
+def save_aux(model) -> dict | None:
+    """The model's PYTHON-side state (whitener EMAs, queues, counters --
+    anything not in state_dict), via its optional save_aux() hook.
+    Versioned: load warns + cold-starts on mismatch instead of crashing."""
+    hook = getattr(model, "save_aux", None)
+    if not callable(hook):
+        return None
+    return {"version": AUX_VERSION, "state": hook()}
+
+
+def load_aux(model, aux: dict | None) -> None:
+    if not aux:
+        return
+    if int(aux.get("version", -1)) != AUX_VERSION:
+        print(f"resume: aux state version {aux.get('version')} != {AUX_VERSION} "
+              "-- cold-starting model-side state", flush=True)
+        return
+    model.load_aux(aux["state"])
+
+
+def _numpy_rng_state() -> dict:
+    """Portable numpy RNG state: raw get_state() holds a ndarray, which
+    weights_only=True loads refuse -- bytes + primitives load anywhere."""
+    name, keys, pos, *rest = np.random.get_state()
+    return {"name": name, "keys": keys.tobytes(), "pos": int(pos), "rest": list(rest)}
+
+
+def _numpy_rng_restore(d: dict) -> None:
+    np.random.set_state((d["name"], np.frombuffer(d["keys"], dtype=np.uint32).copy(),
+                         int(d["pos"]), *d["rest"]))
+
+
+def _rng_state() -> dict:
+    state = {"torch": torch.get_rng_state(),
+             "numpy": _numpy_rng_state(),
+             "python": random.getstate()}
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def _restore_rng(state: dict | None) -> None:
+    """Bit-exact continuation needs the RNG where the checkpoint left it
+    (dropout). Global, restored AFTER task/model construction (which must
+    replay its own init draws under the run seed)."""
+    if not state:
+        print("resume: checkpoint holds no RNG state -- continuing unseeded", flush=True)
+        return
+    torch.set_rng_state(state["torch"])
+    _numpy_rng_restore(state["numpy"])
+    random.setstate(state["python"])
+    if state.get("cuda") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+class GuardTrip(RuntimeError):
+    """A train.guards abort condition fired. The message starts with the
+    guard's `abort` name, so FAILED greps find it (v35's 'ROUTER LOCKED:
+    ...' style)."""
+
+
+def _parse_guards(tr: dict) -> list[dict]:
+    """Structural validation of train.guards (load_config time): each
+    guard needs a metric, exactly one of above/below, integer streak /
+    window >= 1. The metric-exists check needs the run's columns, so it
+    lives in _Guards (run start) and in `check()` (dry run)."""
+    out = []
+    for i, g in enumerate(tr.get("guards") or []):
+        where = f"train.guards[{i}]"
+        if not isinstance(g, dict) or not isinstance(g.get("metric"), str):
+            raise ValueError(f"{where}: needs a 'metric' name, got {g!r}")
+        above, below = g.get("above"), g.get("below")
+        if (above is None) == (below is None):
+            raise ValueError(f"{where} ({g['metric']}): exactly one of 'above' / 'below'")
+        streak, window = int(g.get("streak", 1)), g.get("window")
+        if streak < 1:
+            raise ValueError(f"{where} ({g['metric']}): streak must be >= 1, got {streak}")
+        if window is not None and int(window) < 1:
+            raise ValueError(f"{where} ({g['metric']}): window must be >= 1, got {window}")
+        out.append({"metric": g["metric"],
+                    "above": None if above is None else float(above),
+                    "below": None if below is None else float(below),
+                    "streak": streak,
+                    "window": None if window is None else int(window),
+                    "abort": str(g.get("abort") or g["metric"].upper())})
+    return out
+
+
+class _Guards:
+    """The live guard state for one run: per-guard value history (for
+    window medians) and consecutive-violation streaks. `check` is called
+    by the modes after every logged row; a trip raises GuardTrip."""
+
+    def __init__(self, tr: dict, fields: list[str]):
+        self.guards = _parse_guards(tr)
+        for g in self.guards:
+            if g["metric"] not in fields:
+                raise ValueError(
+                    f"train.guards watches '{g['metric']}', which this run does not log "
+                    f"(columns: {', '.join(f for f in fields if f not in ('step', 'wall'))})"
+                )
+        self._hist = [collections.deque(maxlen=g["window"] or 1) for g in self.guards]
+        self._streak = [0] * len(self.guards)
+
+    def check(self, row: dict) -> None:
+        for i, g in enumerate(self.guards):
+            try:
+                v = float(row[g["metric"]])
+            except (KeyError, TypeError, ValueError):
+                continue  # a row without the metric cannot violate
+            hist = self._hist[i]
+            hist.append(v)
+            if g["window"]:
+                if len(hist) < g["window"]:
+                    continue  # v35 semantics: judge only a FULL window
+                value = float(np.median(hist))
+            else:
+                value = v
+            bad = value > g["above"] if g["above"] is not None else value < g["below"]
+            self._streak[i] = self._streak[i] + 1 if bad else 0
+            if self._streak[i] >= g["streak"]:
+                cmp = f">{g['above']:g}" if g["above"] is not None else f"<{g['below']:g}"
+                raise GuardTrip(
+                    f"{g['abort']}: {g['metric']} {value:.6g} {cmp} "
+                    f"for {self._streak[i]} consecutive rows"
+                )
+
+    def state(self) -> dict:
+        """Streak + window history for checkpoints: a chunked run must not
+        lose a 19-step violation count at a chunk boundary."""
+        return {"streak": list(self._streak),
+                "hist": [list(h) for h in self._hist]}
+
+    def restore(self, state: dict | None) -> None:
+        if not state:
+            return
+        for i, streak in enumerate(state.get("streak", [])):
+            if i < len(self._streak):
+                self._streak[i] = int(streak)
+        for i, hist in enumerate(state.get("hist", [])):
+            if i < len(self._hist):
+                self._hist[i].clear()
+                self._hist[i].extend(hist)
+
+
+class ChunkStop(Exception):
+    """train.chunk_steps budget spent: snapshot + exit 2, NO sentinel."""
+
+
+class ResumeError(ValueError):
+    """A resume request that cannot be honored (nothing to resume, DONE,
+    live pid, changed columns...)."""
+
+
+class Runner:
+    """metrics.csv + TensorBoard + checkpoints, one row per step.
+
+    append=(header, rows) switches to RESUME mode: metrics.csv is opened
+    for appending, the existing header must match the columns this config
+    would write (a mid-run config change is a ResumeError), and rows whose
+    (phase, K, step) key was already logged are skipped -- a crash between
+    a row and its checkpoint cannot double-log.
+
+    chunk_limit > 0 arms the chunk-stop budget (train.chunk_steps): the
+    NEXT mode to call chunk_stop() past the limit snapshots (weights +
+    optimizer + aux + RNG) and raises ChunkStop; execute() then writes the
+    CHUNKED marker and exits 2 without a verdict."""
+
+    def __init__(self, mode: str, exp: Experiment, run_dir: Path,
+                 append: tuple[list[str] | None, list[dict]] | None = None):
         self.mode, self.exp, self.run_dir = mode, exp, run_dir
         self.cfg, self.model, self.device = exp.cfg, exp.model, exp.device
         self.step = 0
         self.t0 = time.time()
+        self.resume_ckpt: dict | None = None
+        self.chunk_limit = 0
         # One val forward up front: it fixes the metric columns AND fails
         # fast (-> FAILED) when model and task don't fit together.
         _, metrics = exp.evaluate()
         self.fields = metric_fields(mode, exp, metrics, train_part_names(exp))
-        self._f = (run_dir / "metrics.csv").open("w", newline="")
+        if append is None:
+            self._seen: set = set()
+            self._f = (run_dir / "metrics.csv").open("w", newline="")
+        else:
+            header, rows = append
+            if header is not None and list(header) != self.fields:
+                raise ResumeError(
+                    "metrics columns changed between chunks: file has "
+                    f"{list(header)}, this config writes {self.fields} -- "
+                    "refusing to append mismatched rows"
+                )
+            self._seen = {(r.get("phase"), r.get("K"), r["step"]) for r in rows}
+            self._f = (run_dir / "metrics.csv").open("a", newline="")
         self.csv = csv.DictWriter(self._f, fieldnames=self.fields, extrasaction="ignore")
-        self.csv.writeheader()
+        if append is None:
+            self.csv.writeheader()
+        self.guards = _Guards(self.cfg["train"], self.fields)
         self.tb = SummaryWriter(log_dir=str(run_dir))
         self.ckpt_dir = run_dir / "checkpoints"
         self.ckpt_dir.mkdir(exist_ok=True)
 
     def log(self, row: dict) -> None:
         row = {"step": self.step, "wall": round(time.time() - self.t0, 3), **row}
+        key = (row.get("phase"), row.get("K"), row["step"])
+        if key in self._seen:
+            print(f"resume: skipping duplicate metrics row {key}", flush=True)
+            return
+        self._seen.add(key)
         self.csv.writerow(row)
         self._f.flush()  # the agent tails this file; every row must land
-        for key, value in row.items():
-            if key not in ("step", "wall") and isinstance(value, (int, float)):
-                self.tb.add_scalar(key, value, self.step)
+        for key2, value in row.items():
+            if key2 not in ("step", "wall") and isinstance(value, (int, float)):
+                self.tb.add_scalar(key2, value, self.step)
         self.tb.flush()  # live TensorBoard: don't wait for flush_secs (120 s)
+        self.guards.check(row)  # train.guards abort AFTER the row lands
 
-    def checkpoint(self, extra: dict | None = None) -> None:
+    def checkpoint(self, extra: dict | None = None, opt: torch.optim.Optimizer | None = None) -> None:
         state = {
             "mode": self.mode,
             "step": self.step,
             "config": self.cfg,
             "model": self.model.state_dict(),
+            "rng": _rng_state(),
+            "aux": save_aux(self.model),
+            "guards": self.guards.state(),
+            **({"optimizer": opt.state_dict()} if opt is not None else {}),
             **(extra or {}),
         }
         torch.save(state, self.ckpt_dir / f"step_{self.step}.pt")
@@ -627,6 +1008,15 @@ class Runner:
             for old in steps[:-keep]:
                 old.unlink(missing_ok=True)
 
+    def chunk_stop(self, opt: torch.optim.Optimizer) -> None:
+        """Raise ChunkStop when the chunk budget is spent (modes call this
+        after logging each step; the snapshot lives in checkpoints/)."""
+        if self.chunk_limit and self.step >= self.chunk_limit:
+            self.checkpoint(opt=opt)
+            print(f"chunk stop at step {self.step} (budget {self.chunk_limit}); "
+                  "resume to continue", flush=True)
+            raise ChunkStop(self.step)
+
     def close(self) -> None:
         self.tb.close()
         self._f.close()
@@ -635,8 +1025,14 @@ class Runner:
 def metric_fields(mode: str, exp: "Experiment", metrics: dict, train_parts: list[str] | None = None) -> list[str]:
     """The metrics.csv header a run will have: mode columns, eval metrics,
     train_<k> for the parts training_loss returns IN TRAINING (eval-only
-    parts such as accuracy sweeps get no empty train_ column), wall."""
-    cols = MODE_COLUMNS[mode]
+    parts such as accuracy sweeps get no empty train_ column), wall.
+    Phase-curriculum runs (train.phases) replace the epoch header with a
+    step header carrying phase and K."""
+    if mode == "pretrain" and exp.cfg["train"].get("phases"):
+        cols = ["step", "phase", "K", "train_loss", "val_loss", "grad_norm",
+                "lr", "peak_mem_mb"]
+    else:
+        cols = MODE_COLUMNS[mode]
     if not exp.custom_loss:
         train_cols = []
     elif train_parts is not None:
@@ -732,61 +1128,171 @@ def run_ga(r: Runner) -> None:
 def run_pretrain(r: Runner, teacher: torch.nn.Module | None = None) -> None:
     tr, exp = r.cfg["train"], r.exp
     alpha = float(r.cfg["distill"]["alpha"]) if teacher is not None else 0.0
-    opt = make_optimizer(r.model.parameters(), tr)
+    opt = make_optimizer(r.model.named_parameters(), tr)
     epochs, per_epoch, bs = int(tr["epochs"]), int(tr["batches_per_epoch"]), int(tr["batch_size"])
     accum = max(1, int(tr.get("grad_accum", 1)))
     total_steps, opt_step = epochs * per_epoch, 0
+    start_epoch = 1
+    if r.resume_ckpt is not None:
+        ck = r.resume_ckpt
+        if ck.get("optimizer"):
+            opt.load_state_dict(ck["optimizer"])
+        else:
+            print("resume: checkpoint has no optimizer state -- fresh optimizer", flush=True)
+        start_epoch = int(ck["step"]) + 1
+        opt_step = (start_epoch - 1) * per_epoch
+        print(f"resume: continuing at epoch {start_epoch}/{epochs}", flush=True)
+    if start_epoch > epochs:
+        raise ResumeError(f"checkpoint is at epoch {start_epoch - 1} of {epochs} -- nothing to resume")
     if teacher is not None and exp.custom_loss:
         raise ValueError("distill needs model outputs; this model computes its own loss (training_loss)")
     cuda = torch.device(r.device).type == "cuda"
-    for epoch in range(1, epochs + 1):
-        r.step = epoch
-        r.model.train()
-        total = distill_total = grad_norm = 0.0
-        part_sums: dict[str, float] = {}
-        if cuda:
-            torch.cuda.reset_peak_memory_stats(r.device)
-        for _ in range(per_epoch):
-            for group in opt.param_groups:
-                group["lr"] = lr_at(opt_step, total_steps, tr)
-            opt.zero_grad(set_to_none=True)
-            for micro in range(accum):
-                x, y = exp.batch(bs, opt_step * accum + micro)
-                with autocast(r.cfg, r.device):
-                    if exp.custom_loss:
+    smoothing = _LabelSmoothing(float(tr.get("label_smoothing", 0.0)))
+    with smoothing:
+        for epoch in range(1, epochs + 1):
+            r.step = epoch
+            r.model.train()
+            smoothing.on = label_smoothing_active(r.model, tr)
+            total = distill_total = grad_norm = 0.0
+            part_sums: dict[str, float] = {}
+            if cuda:
+                torch.cuda.reset_peak_memory_stats(r.device)
+            for _ in range(per_epoch):
+                for group in opt.param_groups:
+                    group["lr"] = lr_at(opt_step, total_steps, tr) * float(group.get("lr_mult", 1.0))
+                opt.zero_grad(set_to_none=True)
+                for micro in range(accum):
+                    x, y = exp.batch(bs, opt_step * accum + micro)
+                    with autocast(r.cfg, r.device):
+                        if exp.custom_loss:
+                            loss, parts = exp.compute_loss(x, y)
+                            for k, v in parts.items():
+                                part_sums[k] = part_sums.get(k, 0.0) + v / (accum * per_epoch)
+                        else:
+                            out = r.model(x)
+                            loss = exp.loss(out, y)
+                        if teacher is not None:
+                            with torch.no_grad():
+                                t_out = teacher(x)
+                            d_loss = exp.distill_loss(out, t_out, y)
+                            distill_total += float(d_loss.detach()) / accum
+                            loss = (1 - alpha) * loss + alpha * d_loss
+                    (loss / accum).backward()
+                    total += float(loss.detach()) / accum
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(r.model.parameters(), float(tr["grad_clip"])))
+                opt.step()
+                opt_step += 1
+            val_loss, metrics = exp.evaluate()
+            row = {
+                "epoch": epoch,
+                "train_loss": round(total / max(per_epoch, 1), 6),
+                "val_loss": round(val_loss, 6),
+                "grad_norm": round(grad_norm, 6),
+                "lr": float(f"{opt.param_groups[0]['lr']:.6g}"),
+                "peak_mem_mb": round(torch.cuda.max_memory_allocated(r.device) / 2**20, 1) if cuda else 0.0,
+                **metrics,
+                **{f"train_{k}": round(v, 6) for k, v in part_sums.items()},
+            }
+            if teacher is not None:
+                row["distill_loss"] = round(distill_total / max(per_epoch, 1), 6)
+            r.log(row)
+            if _due(epoch, epochs, int(tr["checkpoint_every"])):
+                r.checkpoint(opt=opt)
+            r.chunk_stop(opt)
+
+
+def run_phases(r: Runner) -> None:
+    """Named step curriculum over `train.phases` (P1): every phase is a
+    list of (k, nsteps) blocks -- flat phases are one block at k=0. One
+    optimizer step AND one metrics row per step. The lr schedule resets
+    INSIDE every block (a cosine decays within each K stage, v35's
+    P2_LR_PER_BLOCK made generic). Before every step the model hook
+    `set_loop_context(phase, k, block, block_steps, fast_warm)` is called
+    when defined; the engine never interprets the values."""
+    tr, exp = r.cfg["train"], r.exp
+    opt = make_optimizer(r.model.named_parameters(), tr)
+    bs, accum = int(tr["batch_size"]), max(1, int(tr.get("grad_accum", 1)))
+    cuda = torch.device(r.device).type == "cuda"
+    blocks = [(phase, k, n) for phase in tr["phases"] for k, n in _phase_blocks(phase)]
+    total = sum(n for _, _, n in blocks)
+    hook = getattr(r.model, "set_loop_context", None)
+    if not callable(hook):
+        hook = None
+    step = 0
+    if r.resume_ckpt is not None:
+        ck = r.resume_ckpt
+        if ck.get("optimizer"):
+            opt.load_state_dict(ck["optimizer"])
+        else:
+            print("resume: checkpoint has no optimizer state -- fresh optimizer", flush=True)
+        step = int(ck["step"])
+        print(f"resume: continuing at step {step}/{total}", flush=True)
+    if step >= total:
+        raise ResumeError(f"checkpoint is at step {step} of {total} -- nothing to resume")
+    # Fast-forward the curriculum: `skip` counts steps already done, walking
+    # blocks in order; the surviving offset restarts mid-block exactly.
+    skip = step
+    smoothing = _LabelSmoothing(float(tr.get("label_smoothing", 0.0)))
+    with smoothing:
+        for phase, k, nsteps in blocks:
+            name = str(phase.get("name", "phase"))
+            sched = {
+                "lr": float(phase.get("lr", tr["lr"])),
+                "warmup_steps": int(phase.get("warmup_steps", tr.get("warmup_steps", 0))),
+                "lr_schedule": phase.get("lr_schedule", tr.get("lr_schedule", "constant")),
+                "min_lr_frac": tr.get("min_lr_frac", 0.1),
+            }
+            fast_n = int(phase.get("fast_warm_steps", 0))
+            start_j = 0
+            if skip >= nsteps:
+                skip -= nsteps
+                continue
+            start_j = skip
+            skip = 0
+            for j in range(start_j, nsteps):
+                step += 1
+                r.step = step
+                r.model.train()
+                if hook is not None:
+                    hook(phase=name, k=k, block=j, block_steps=nsteps,
+                         fast_warm=j < fast_n)
+                # AFTER the context hook: a model's label_smoothing_on veto
+                # must see THIS step's phase, not the previous one.
+                smoothing.on = label_smoothing_active(r.model, tr)
+                for group in opt.param_groups:
+                    group["lr"] = lr_at(j, nsteps, sched) * float(group.get("lr_mult", 1.0))
+                opt.zero_grad(set_to_none=True)
+                total_loss = grad_norm = 0.0
+                part_sums: dict[str, float] = {}
+                if cuda:
+                    torch.cuda.reset_peak_memory_stats(r.device)
+                for micro in range(accum):
+                    x, y = exp.batch(bs, step * accum + micro)
+                    with autocast(r.cfg, r.device):
                         loss, parts = exp.compute_loss(x, y)
-                        for k, v in parts.items():
-                            part_sums[k] = part_sums.get(k, 0.0) + v / (accum * per_epoch)
-                    else:
-                        out = r.model(x)
-                        loss = exp.loss(out, y)
-                    if teacher is not None:
-                        with torch.no_grad():
-                            t_out = teacher(x)
-                        d_loss = exp.distill_loss(out, t_out, y)
-                        distill_total += float(d_loss.detach()) / accum
-                        loss = (1 - alpha) * loss + alpha * d_loss
-                (loss / accum).backward()
-                total += float(loss.detach()) / accum
-            grad_norm = float(torch.nn.utils.clip_grad_norm_(r.model.parameters(), float(tr["grad_clip"])))
-            opt.step()
-            opt_step += 1
-        val_loss, metrics = exp.evaluate()
-        row = {
-            "epoch": epoch,
-            "train_loss": round(total / max(per_epoch, 1), 6),
-            "val_loss": round(val_loss, 6),
-            "grad_norm": round(grad_norm, 6),
-            "lr": float(f"{opt.param_groups[0]['lr']:.6g}"),
-            "peak_mem_mb": round(torch.cuda.max_memory_allocated(r.device) / 2**20, 1) if cuda else 0.0,
-            **metrics,
-            **{f"train_{k}": round(v, 6) for k, v in part_sums.items()},
-        }
-        if teacher is not None:
-            row["distill_loss"] = round(distill_total / max(per_epoch, 1), 6)
-        r.log(row)
-        if _due(epoch, epochs, int(tr["checkpoint_every"])):
-            r.checkpoint()
+                        for key, v in parts.items():
+                            part_sums[key] = part_sums.get(key, 0.0) + v / accum
+                    (loss / accum).backward()
+                    total_loss += float(loss.detach()) / accum
+                grad_norm = float(torch.nn.utils.clip_grad_norm_(r.model.parameters(), float(tr["grad_clip"])))
+                opt.step()
+                val_loss, metrics = exp.evaluate()
+                r.log(
+                    {
+                        "phase": name,
+                        "K": k,
+                        "train_loss": round(total_loss, 6),
+                        "val_loss": round(val_loss, 6),
+                        "grad_norm": round(grad_norm, 6),
+                        "lr": float(f"{opt.param_groups[0]['lr']:.6g}"),
+                        "peak_mem_mb": round(torch.cuda.max_memory_allocated(r.device) / 2**20, 1) if cuda else 0.0,
+                        **metrics,
+                        **{f"train_{key}": round(v, 6) for key, v in part_sums.items()},
+                    }
+                )
+                if _due(step, total, int(tr["checkpoint_every"])):
+                    r.checkpoint(opt=opt)
+                r.chunk_stop(opt)
 
 
 def run_rl(r: Runner) -> None:
@@ -798,7 +1304,7 @@ def run_rl(r: Runner) -> None:
     if exp.custom_loss:
         raise ValueError("rl needs policy logits from model(x); this model computes its own loss (training_loss)")
     beta, steps = float(tr["entropy_beta"]), int(tr["steps"])
-    opt = make_optimizer(r.model.parameters(), tr)
+    opt = make_optimizer(r.model.named_parameters(), tr)
     baseline = 0.0
     r.model.train()
     for step in range(1, steps + 1):
@@ -880,7 +1386,7 @@ class RunDirInUse(ValueError):
 
 # Anything the engine (or cli.py launch) writes into a run dir.
 RUN_FILES = ("config.yaml", "metrics.csv", "meta.json", "train.log",
-             "PID", "DONE", "FAILED", "checkpoints", "src")
+             "PID", "DONE", "FAILED", "CHUNKED", "checkpoints", "src")
 
 
 def claim_run_dir(run_dir: Path) -> None:
@@ -932,7 +1438,7 @@ def provenance(run_dir: Path, config_path: Path, exp: Experiment) -> None:
 
 
 def execute(config, mode: str | None = None, device: str | None = None,
-            run_dir: str | Path | None = None) -> int:
+            run_dir: str | Path | None = None, resume: bool = False) -> int:
     """Run one experiment in the foreground; returns the exit code.
     EVERYTHING after the stale sentinels are cleared is inside the try,
     so a failed (or stopped) run always leaves FAILED behind.
@@ -941,12 +1447,36 @@ def execute(config, mode: str | None = None, device: str | None = None,
     Plug-ins still resolve against the ORIGINAL config's directory, so
     a read-only config (a container's /opt) can write to /runs/<id>.
     An explicit run_dir must be new (RunDirInUse, raised before any
-    write) and receives the resolved config as config.yaml."""
+    write) and receives the resolved config as config.yaml.
+
+    resume=True continues a CHUNKED / FAILED / DEAD run from
+    checkpoints/latest.pt (weights, optimizer, RNG, aux state); the
+    metrics.csv is appended and duplicate rows skipped. A DONE run is
+    refused (launch starts a new run). Returns 2 when the chunk budget
+    (train.chunk_steps / LLUNG_CHUNK_STEPS) is spent: the snapshot is in
+    checkpoints/ and the CHUNKED marker is written, NO verdict."""
     config_path = Path(config).resolve()
     external = run_dir is not None and Path(run_dir).resolve() != config_path.parent
     run_dir = Path(run_dir).resolve() if external else config_path.parent
-    if external:
-        claim_run_dir(run_dir)
+    ckpt_file = run_dir / "checkpoints" / "latest.pt"
+    ckpt = None
+    if resume:
+        if (run_dir / "DONE").exists():
+            raise ResumeError(f"{run_dir.name} is DONE -- launch starts a new run")
+        pid, _ = monitor.read_pid(run_dir)
+        if pid is not None and pid != os.getpid() and monitor.pid_alive(pid):
+            raise ResumeError(f"{run_dir.name} is RUNNING (pid {pid}) -- stop it first")
+        if not ckpt_file.is_file():
+            raise ResumeError(f"no checkpoint at {ckpt_file} -- nothing to resume")
+        ckpt = torch.load(ckpt_file, map_location="cpu", weights_only=False)
+        # an explicit resume retries: clear the stale verdict/marker, keep metrics
+        for stale in ("FAILED", "CHUNKED"):
+            (run_dir / stale).unlink(missing_ok=True)
+    else:
+        if external:
+            claim_run_dir(run_dir)
+        for stale in ("DONE", "FAILED", "CHUNKED"):  # a rerun must not inherit a verdict
+            (run_dir / stale).unlink(missing_ok=True)
     run_dir.mkdir(parents=True, exist_ok=True)
     for stale in ("DONE", "FAILED"):  # a rerun must not inherit a verdict
         (run_dir / stale).unlink(missing_ok=True)
@@ -958,16 +1488,42 @@ def execute(config, mode: str | None = None, device: str | None = None,
     r = None
     try:
         cfg = load_config(config_path, mode, device)
-        if external:  # self-describing for status / ls / reruns
+        if resume and cfg["mode"] in ("ga", "rl"):
+            raise ResumeError(f"resume is only supported in pretrain mode (got '{cfg['mode']}')")
+        if external and not resume:  # self-describing for status / ls / reruns
             (run_dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False))
         seed_everything(int(cfg["seed"]))
         exp = Experiment(cfg, search_path(config_path), pick_device(cfg["device"]))
+        if resume and ckpt is not None:
+            exp.model.load_state_dict(ckpt["model"])
+            load_aux(exp.model, ckpt.get("aux"))
+            _restore_rng(ckpt.get("rng"))
+            print(f"resume: restored weights + aux from step {ckpt.get('step')}", flush=True)
         provenance(run_dir, config_path, exp)
-        r = Runner(cfg["mode"], exp, run_dir)
+        append = None
+        if resume:
+            metrics_file = run_dir / "metrics.csv"
+            if metrics_file.is_file():
+                with metrics_file.open(newline="") as f:
+                    reader = csv.DictReader(f)
+                    append = (reader.fieldnames, list(reader))
+        r = Runner(cfg["mode"], exp, run_dir, append=append)
+        r.resume_ckpt = ckpt
+        if ckpt is not None:
+            r.guards.restore(ckpt.get("guards"))
+        chunk = int(os.environ.get("LLUNG_CHUNK_STEPS")
+                    or cfg["train"].get("chunk_steps") or 0)
+        start_at = int(ckpt["step"]) if (resume and ckpt is not None) else 0
+        r.chunk_limit = start_at + chunk if chunk > 0 else 0
+        if r.chunk_limit:
+            print(f"chunk budget: stop after step {r.chunk_limit} "
+                  f"({chunk} steps this process)", flush=True)
         if cfg["mode"] == "ga":
             run_ga(r)
         elif cfg["mode"] == "rl":
             run_rl(r)
+        elif cfg["train"].get("phases"):
+            run_phases(r)
         else:
             teacher = None
             if cfg["mode"] == "distill":
@@ -979,6 +1535,12 @@ def execute(config, mode: str | None = None, device: str | None = None,
             f"exit=0\nmode={cfg['mode']}\nsteps={r.step}\ndevice={exp.device}\n",
         )
         return 0
+    except ResumeError:
+        raise  # a user error (bad resume request), not a run failure: no FAILED sentinel
+    except ChunkStop as e:
+        write_sentinel(run_dir, "CHUNKED",
+                       f"step={e.args[0] if e.args else (r.step if r is not None else '?')}\n")
+        return 2
     except BaseException:  # incl. Stopped / KeyboardInterrupt
         write_sentinel(run_dir, "FAILED", traceback.format_exc())
         if external and not (run_dir / "config.yaml").exists():
@@ -1029,14 +1591,33 @@ def check(config, mode: str | None = None, device: str | None = None) -> str:
         warnings.append("val_loss is not finite")
     if cfg["mode"] in ("pretrain", "distill", "rl"):
         exp.model.train()
-        xb, yb = exp.batch(min(int(cfg["train"]["batch_size"]), 8), 0)
-        exp.model.zero_grad()
-        with autocast(cfg, exp.device):
-            loss, parts = exp.compute_loss(xb, yb)
-        loss.backward()
-        if parts:
-            lines.append("train step: " + "   ".join(f"{k} {v:.4g}" for k, v in parts.items()))
-        dead = [n for n, p in exp.model.named_parameters() if p.requires_grad and p.grad is None]
+        # Phase-curriculum configs get one dry forward+backward PER BLOCK
+        # (fail fast at every curriculum stage, not just the first).
+        if cfg["mode"] == "pretrain" and cfg["train"].get("phases"):
+            stages = [(str(p.get("name", "phase")), k)
+                      for p in cfg["train"]["phases"] for k, _ in _phase_blocks(p)]
+        else:
+            stages = [(None, 0)]
+        ctx_hook = getattr(exp.model, "set_loop_context", None)
+        stage_parts: list[tuple[str | None, int, dict]] = []
+        dead = []
+        for stage_name, stage_k in stages:
+            if stage_name is not None and callable(ctx_hook):
+                ctx_hook(phase=stage_name, k=stage_k, block=0, block_steps=1, fast_warm=False)
+            xb, yb = exp.batch(min(int(cfg["train"]["batch_size"]), 8), 0)
+            exp.model.zero_grad()
+            with autocast(cfg, exp.device):
+                loss, parts = exp.compute_loss(xb, yb)
+            loss.backward()
+            stage_parts.append((stage_name, stage_k, parts))
+            dead = [n for n, p in exp.model.named_parameters() if p.requires_grad and p.grad is None]
+            exp.model.zero_grad()
+        for stage_name, stage_k, parts in stage_parts:
+            if not parts:
+                continue
+            rendered = "   ".join(f"{k} {v:.4g}" for k, v in parts.items())
+            label = "train step:" if stage_name is None else f"train step [{stage_name} k={stage_k}]:"
+            lines.append(f"{label} {rendered}")
         if dead:
             warnings.append(f"{len(dead)} parameter tensors get no gradient: {', '.join(dead[:5])}")
         exp.model.zero_grad()
@@ -1050,6 +1631,12 @@ def check(config, mode: str | None = None, device: str | None = None) -> str:
     mon, problems = monitor.parse_monitor(cfg.get("monitor"))
     warnings.extend(f"monitor config: {e}" for e in problems)
     fields = metric_fields(cfg["mode"], exp, metrics, train_part_names(exp))
+    try:
+        for g in _parse_guards(cfg["train"]):
+            if g["metric"] not in fields:
+                warnings.append(f"train.guards watches '{g['metric']}', which this run does not log")
+    except ValueError as e:
+        warnings.append(f"train.guards: {e}")
     for w in mon["watch"]:
         if w["metric"] not in fields:
             warnings.append(f"monitor watches '{w['metric']}', which this run does not log "
