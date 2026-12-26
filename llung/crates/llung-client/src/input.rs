@@ -91,6 +91,20 @@ impl ClientCore {
                     args: args.to_string(),
                 }))
             }
+            "/id" => {
+                // No argument: your own id (resolve_peer excludes it).
+                // An argument resolves like /invite: name, name@prefix or
+                // key prefix.
+                let q = args.trim();
+                if q.is_empty() || q.eq_ignore_ascii_case("me") {
+                    self.notice(format!("you are {} ({})", self.my_name, self.peer_id));
+                } else {
+                    match self.resolve_peer(q) {
+                        Ok(pid) => self.notice(format!("{q} → {}", pid.to_base58())),
+                        Err(e) => self.notice(e),
+                    }
+                }
+            }
             "/invite" => {
                 if let Err(e) = self.handle_invite_command(args, db).await {
                     self.notice(e);

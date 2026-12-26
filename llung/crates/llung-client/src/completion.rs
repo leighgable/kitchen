@@ -106,6 +106,7 @@ fn for_input_in(
 /// Every slash command with a one-line description, in `/help` order.
 pub const COMMANDS: &[(&str, &str)] = &[
     ("/join", "switch to a topic"),
+    ("/id", "peer id: yours or a peer's"),
     ("/invite", "invite peers to a topic"),
     ("/agent", "spawn · allow · deny"),
     ("/status", "what each local agent is doing"),

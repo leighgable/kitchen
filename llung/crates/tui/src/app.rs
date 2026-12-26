@@ -1389,7 +1389,7 @@ impl App {
                 buf.set_string(x0 + 1, y0, " Peers ", theme.style(Role::PanelTitle));
                 let mut y = y0 + 2;
                 for (peer_id, name, avatar, relayed) in peers.iter() {
-                    if y + 2 >= y1 {
+                    if y + 3 >= y1 {
                         break;
                     }
 
@@ -1408,10 +1408,12 @@ impl App {
                         );
                     }
 
-                    let base = if name.is_empty() {
-                        &peer_id[..8.min(peer_id.len())]
-                    } else {
+                    let has_name = !name.is_empty();
+                    let base = if has_name {
                         name.as_str()
+                    } else {
+                        // No name yet: the truncated id IS the display.
+                        &peer_id[..8.min(peer_id.len())]
                     };
                     // Relayed peers get a marker (⛁ = through a relay).
                     let name = if *relayed {
@@ -1421,8 +1423,15 @@ impl App {
                     };
                     let avail = (x1.saturating_sub(x0 + 1)) as usize;
                     buf.set_stringn(x0 + 1, y + 2, name, avail, theme.style(Role::PeerName));
+                    // Peer-id prefix under the name: what /invite wants
+                    // and what you copy into relay multiaddrs / invites.
+                    // (Peers without a name show the prefix as their name.)
+                    if has_name {
+                        let short = format!("{}…", &peer_id[..8.min(peer_id.len())]);
+                        buf.set_stringn(x0 + 1, y + 3, short, avail, theme.style(Role::Dim));
+                    }
 
-                    // Avatar (2 rows) + name row + 1 row of padding.
+                    // Avatar (2 rows) + name row + id row + 1 of padding.
                     y += 4;
                 }
             }
